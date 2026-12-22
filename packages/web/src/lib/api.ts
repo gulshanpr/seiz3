@@ -9,6 +9,8 @@ import { snapshotSchema } from "@seiz3/shared/types";
 
 /** The demo snapshot, with the schema's defaults for fields added after it was recorded. */
 const fixture = snapshotSchema.parse(fixtureJson);
+/** A recorded snapshot, shown (labelled as an example) until the live one arrives, or while the API can't be reached. */
+export const exampleSnapshot = fixture;
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8787";
 const USE_FIXTURE = process.env.NEXT_PUBLIC_USE_FIXTURE === "1";

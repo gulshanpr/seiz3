@@ -35,6 +35,17 @@ const coreAccount = dep.hedgeAccount;
 const transport = (url: string | undefined) => http(url, { timeout: 8_000, retryCount: 1 });
 const client = createPublicClient({ chain, transport: transport(rpcUrl) }) as PublicClient;
 
+// /tx/<hash> falls back to a full-history RPC: publicnode and sepolia.base.org both prune blocks before 60M (and
+// publicnode the transactions too), so the page 404'd for every past liquidation. Tenderly's keyless public gateway
+// keeps them all (2026-12); TX_RPC_URL points elsewhere (Infura serves them too).
+const HISTORY_RPC = { "base-sepolia": "https://base-sepolia.gateway.tenderly.co" } as const;
+const txClients: PublicClient[] = [client];
+const historyUrl = env.TX_RPC_URL ?? (remote ? HISTORY_RPC[remote] : undefined);
+if (historyUrl !== undefined && historyUrl !== rpcUrl) {
+  // a slow history RPC only slows /tx: the 1 s poll never uses it
+  txClients.push(createPublicClient({ chain, transport: http(historyUrl, { timeout: 10_000, retryCount: 1 }) }) as PublicClient);
+}
+
 const chainId = await client.getChainId();
 if (chainId !== dep.chainId) {
   throw new Error(`RPC is chain ${chainId}, but the deployment file is for chain ${dep.chainId}`);
@@ -71,9 +82,13 @@ collector.start(env.POLL_MS);
 const app = new Hono();
 app.use("*", cors());
 
+// ok: the API polls, and the vault's view of HyperCore is current. A stale gateway (relayer and CRE both down, e.g. out
+// of gas) used to read ok while every vault value read 0. The status stays 200 either way: the container healthcheck
+// and the deploy check ask whether the API serves, `ok` whether the system behind it works.
 app.get("/health", (c) =>
   c.json({
-    ok: collector.latest !== null && collector.lastError === null,
+    ok: collector.latest !== null && collector.lastError === null && collector.latest.freshness?.hypercore !== false,
+    freshness: collector.latest?.freshness ?? null,
     network: env.NETWORK,
     vault: dep.vault,
     blockNumber: collector.latest?.blockNumber ?? null,
@@ -121,7 +136,7 @@ app.get("/stream", (c) =>
 app.get("/tx/:hash", async (c) => {
   const hash = c.req.param("hash");
   if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) return c.json({ error: "not a transaction hash" }, 400);
-  const view = await readTx(client, collector.deployment, hash as `0x${string}`, {
+  const view = await readTx(txClients, collector.deployment, hash as `0x${string}`, {
     infoUrl: remote ? (env.HL_INFO_API_URL ?? HL_INFO_API[remote]) : null,
     explorer: EXPLORER[env.NETWORK] ? `${EXPLORER[env.NETWORK]}${coreAccount}` : null,
     txExplorer: TX_EXPLORER[env.NETWORK] || null,
@@ -146,7 +161,11 @@ const faucet =
 app.post("/faucet", async (c) => {
   if (faucet === null) return c.json({ error: "faucet not configured on this API" }, 503);
   const body = (await c.req.json().catch(() => ({}))) as { address?: string };
-  const forwarded = env.TRUST_PROXY === "1" ? c.req.header("x-forwarded-for")?.split(",")[0]?.trim() : undefined;
+  // behind Cloudflare, cf-connecting-ip is the client; x-forwarded-for's first entry is whatever the client sent
+  const forwarded =
+    env.TRUST_PROXY === "1"
+      ? (c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for")?.split(",")[0]?.trim())
+      : undefined;
   const ip = forwarded ?? getConnInfo(c).remote.address ?? "unknown";
   watchlist.add(body.address ?? "");
   const result = await faucet.drip(body.address ?? "", ip);

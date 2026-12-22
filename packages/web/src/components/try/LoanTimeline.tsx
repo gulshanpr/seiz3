@@ -15,15 +15,15 @@ const GATES = [
 function Gates() {
   return (
     <div className="ml-6 flex flex-col gap-2 border-l border-line py-2.5 pr-3 pl-3">
-      <p className="text-[12px] text-muted">
+      <p className="text-ui text-muted">
         Not unwound yet: the vault holds the stock, hedged, until every rule passes at once. Otherwise it waits, if need be
         until the stock market opens.
       </p>
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[3px] border border-line bg-line md:grid-cols-4">
         {GATES.map(([value, text]) => (
           <div key={text} className="flex flex-col gap-0.5 bg-well px-2.5 py-2">
-            <span className="font-mono text-[13px]">{value}</span>
-            <span className="text-[11px] text-faint">{text}</span>
+            <span className="font-mono text-body">{value}</span>
+            <span className="text-meta text-faint">{text}</span>
           </div>
         ))}
       </div>

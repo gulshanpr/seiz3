@@ -1,6 +1,7 @@
 "use client";
 
 import type { Me } from "@/lib/me";
+import { ChevronRightIcon } from "../icons";
 import { Panel, Tag } from "../ui";
 import type { Role } from "./journey";
 import { LendCard } from "./LendCard";
@@ -33,7 +34,7 @@ const ROLES: { key: Role; name: string; venue: string; text: string }[] = [
 export function Roles({ me, role, onRole }: { me: Me | undefined; role: Role | null; onRole: (r: Role | null) => void }) {
   return (
     <Panel title="Other roles" meta={<span>optional</span>} bodyClassName="flex flex-col divide-y divide-line">
-      <p className="px-3 py-2.5 text-[12px] text-muted">
+      <p className="px-3 py-2.5 text-ui leading-relaxed text-muted">
         The steps only need you as the borrower. These are the other people in the same story; open one to try it.
       </p>
       {ROLES.map((r) => {
@@ -44,15 +45,17 @@ export function Roles({ me, role, onRole }: { me: Me | undefined; role: Role | n
               type="button"
               aria-expanded={open}
               onClick={() => onRole(open ? null : r.key)}
-              className={`flex items-start gap-3 px-3 py-2.5 text-left hover:bg-raised ${open ? "bg-raised" : ""}`}
+              className={`flex items-start gap-3 px-3 py-3 text-left hover:bg-raised ${open ? "bg-raised" : ""}`}
             >
               <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <span className="flex items-center gap-2 text-[13px] font-medium">
+                <span className="flex items-center gap-2 text-body font-medium">
                   {r.name} <Tag>{r.venue}</Tag>
                 </span>
-                <span className="text-[11.5px] leading-snug text-faint">{r.text}</span>
+                <span className="text-ui leading-snug text-muted">{r.text}</span>
               </div>
-              <span className={`pt-0.5 font-mono text-[13px] text-muted transition-transform ${open ? "rotate-90" : ""}`}>›</span>
+              <span className={`pt-1 text-muted transition-transform motion-reduce:transition-none ${open ? "rotate-90" : ""}`}>
+                <ChevronRightIcon className="size-3.5" />
+              </span>
             </button>
             {open && (
               <div className="border-t border-line bg-well/60 p-3">

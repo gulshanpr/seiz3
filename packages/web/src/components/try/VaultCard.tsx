@@ -5,7 +5,7 @@ import { seiz3VaultRemoteAbi } from "@seiz3/shared/abis";
 import { dep } from "@/lib/chain";
 import type { Me } from "@/lib/me";
 import { useWallet } from "@/lib/wallet";
-import { Action, AmountInput, Card, Note, Rows, Section, fmt, useAmount } from "./ui";
+import { Action, AmountInput, Card, Note, Rows, Section, exceeds, fmt, useAmount } from "./ui";
 
 const TITLE = "Vault · provide liquidity";
 
@@ -29,7 +29,7 @@ export function VaultCard({ me }: { me: Me | undefined }) {
   return (
     <Card
       title={TITLE}
-      meta={<span>px {v.sharePrice.toFixed(4)}</span>}
+      meta={<span className="font-mono">share {v.sharePrice.toFixed(4)}</span>}
       hint="Your USDC pays for liquidated collateral; the vault earns Morpho's discount and hedges the stock on HyperCore."
     >
       <Rows
@@ -42,8 +42,8 @@ export function VaultCard({ me }: { me: Me | undefined }) {
       />
       <div className="flex flex-col gap-2 border-t border-line pt-3">
         <Section title="Deposit USDC" aside={`wallet ${fmt(me.usdc, 6, 2)}`} />
-        <AmountInput amount={deposit} unit="USDC" max={{ value: me.usdc }} />
-        <Action label="Deposit" onClick={doDeposit} disabled={!deposit.value} className="w-full" />
+        <AmountInput amount={deposit} unit="USDC" label="USDC to deposit in the vault" max={{ value: me.usdc }} />
+        <Action label="Deposit" onClick={doDeposit} disabled={!deposit.value || exceeds(deposit, me.usdc)} className="w-full" />
       </div>
       {(v.shares > 0n || v.queued > 0n) && (
         <div className="flex flex-wrap gap-2">

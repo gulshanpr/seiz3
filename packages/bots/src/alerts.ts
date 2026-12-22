@@ -1,5 +1,5 @@
 import { erc20Abi, type Address } from "viem";
-import { seiz3VaultRemoteAbi } from "@seiz3/shared/abis";
+import { hyperCoreGatewayAbi, seiz3VaultRemoteAbi } from "@seiz3/shared/abis";
 import { client, dep, log, owner, read, usd } from "./chain.js";
 import { env } from "./env.js";
 import type { MarketMaker } from "./marketMaker.js";
@@ -23,12 +23,8 @@ async function alert(key: string, text: string): Promise<void> {
 
 const usd6 = (n: number) => BigInt(Math.round(n * 1e6));
 
-/**
- * What runs out on testnet and only a person can refill: the vault's idle USDC (it pays each liquidation's repayment),
- * the hedge account's HyperCore margin (no bridge from Base: a top-up is a manual HyperCore send), the market maker's
- * margin, the deployer's USDC and ETH (rebalances, oracle updates), and the faucet.
- */
-export async function checkAlerts(mm: MarketMaker | null): Promise<void> {
+/** The vault's own funds: idle USDC and the hedge account's HyperCore margin (its reads need a fresh gateway). */
+async function vaultAlerts(): Promise<void> {
   const [idle, shortfall, coreUsdc] = await Promise.all([
     read<bigint>(dep.usdc, erc20Abi, "balanceOf", [dep.vault]),
     read<bigint>(dep.vault, seiz3VaultRemoteAbi, "marginShortfall"),
@@ -41,6 +37,31 @@ export async function checkAlerts(mm: MarketMaker | null): Promise<void> {
     await alert("vault-margin", `hedge account short on HyperCore margin by ${usd(shortfall)} (Core value ${usd(coreUsdc)}): send it USDC on HyperCore, then to-xyz`);
   } else if (coreUsdc < usd6(env.ALERT_CORE_USDC)) {
     await alert("vault-core", `hedge account HyperCore USDC ${usd(coreUsdc)}: new shorts need margin`);
+  }
+}
+
+/**
+ * What runs out on testnet and only a person can refill: the vault's idle USDC (it pays each liquidation's repayment),
+ * the hedge account's HyperCore margin (no bridge from Base: a top-up is a manual HyperCore send), the market maker's
+ * margin, the deployer's USDC and ETH (rebalances, oracle updates), the relayer's ETH, and the faucet.
+ */
+export async function checkAlerts(mm: MarketMaker | null): Promise<void> {
+  // first: these keep working while the gateway is stale, and running dry is what makes it stale
+  const relayer = await read<Address>(dep.hyperCoreGateway, hyperCoreGatewayAbi, "relayer");
+  const relayerEth = await client.getBalance({ address: relayer });
+  if (relayerEth < BigInt(Math.round(env.ALERT_GAS_ETH * 1e18))) {
+    await alert(
+      "relayer-eth",
+      `relayer ETH ${(Number(relayerEth) / 1e18).toFixed(4)}: the gateway goes stale ~2 min after it runs out, and the ` +
+        `vault with it (send Base Sepolia ETH to ${relayer})`,
+    );
+  }
+
+  // the vault's HyperCore reads revert once the gateway's snapshot is past maxStateAge: say so instead of erroring
+  if (await read<boolean>(dep.hyperCoreGateway, hyperCoreGatewayAbi, "fresh")) {
+    await vaultAlerts();
+  } else {
+    await alert("gateway-stale", "HyperCore gateway stale: no relayer snapshot within maxStateAge (check their gas and logs)");
   }
 
   if (owner !== null) {

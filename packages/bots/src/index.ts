@@ -5,6 +5,7 @@ import { log, owner } from "./chain.js";
 import { MarketMaker } from "./marketMaker.js";
 import { holdUtilization } from "./utilization.js";
 import { checkAlerts } from "./alerts.js";
+import { feedMarket } from "./marketFeed.js";
 import { bots, env } from "./env.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -23,11 +24,19 @@ async function loop(name: string, everyMs: number, step: () => Promise<void>): P
 
 const running: Promise<never>[] = [];
 
-if (bots.has("oracle") || bots.has("pool") || bots.has("buyer") || bots.has("util")) {
-  if (owner === null) throw new Error("the oracle, pool, buyer and util bots need DEPLOYER_PRIVATE_KEY (the oracles' owner)");
+if (bots.has("oracle") || bots.has("pool") || bots.has("buyer") || bots.has("util") || bots.has("market")) {
+  if (owner === null) {
+    throw new Error("the oracle, pool, buyer, util and market bots need DEPLOYER_PRIVATE_KEY (the contracts' owner)");
+  }
   // one loop, so they never race for the deployer's nonce
   running.push(
     loop("evm", env.EVM_INTERVAL_MS, async () => {
+      // first, and on its own: RiskParams' market flag and cap don't depend on HyperCore's gateway being fresh
+      if (bots.has("market")) {
+        await feedMarket().catch((error: unknown) =>
+          log("market", "error", { error: error instanceof Error ? error.message.split("\n")[0] : String(error) }),
+        );
+      }
       // presenter crash in progress: market C's oracle stays down on purpose. The pool keeps following HyperCore's
       // oracle, not market C's, so the vault's unwind (and its slippage check) keeps working through the crash.
       const held = existsSync(env.HOLD_FILE);

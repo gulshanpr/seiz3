@@ -5,7 +5,7 @@ import { iMorphoAbi } from "@seiz3/shared/abis";
 import { dep } from "@/lib/chain";
 import type { Me } from "@/lib/me";
 import { useWallet } from "@/lib/wallet";
-import { Action, AmountInput, Card, Note, Rows, fmt, useAmount } from "./ui";
+import { Action, AmountInput, Card, Note, Rows, exceeds, fmt, useAmount } from "./ui";
 
 const TITLE = "Lend · Morpho Market C";
 
@@ -57,8 +57,8 @@ export function LendCard({ me }: { me: Me | undefined }) {
           ["Wallet", `${fmt(me.usdc, 6, 2)} USDC`],
         ]}
       />
-      <AmountInput amount={amount} unit="USDC" max={{ value: me.usdc, label: "Max" }} />
-      <Action label="Lend USDC" onClick={supply} disabled={!amount.value} className="w-full" />
+      <AmountInput amount={amount} unit="USDC" label="USDC to lend" max={{ value: me.usdc, label: "Max" }} />
+      <Action label="Lend USDC" onClick={supply} disabled={!amount.value || exceeds(amount, me.usdc)} className="w-full" />
       {l.shares > 0n && (
         <Action
           label={withdrawable === l.value ? "Withdraw all" : `Withdraw ${fmt(withdrawable, 6, 2)} USDC (rest is lent out)`}

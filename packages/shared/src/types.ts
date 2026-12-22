@@ -167,6 +167,18 @@ export const snapshotSchema = z.object({
       error: z.string().nullable(),
     })
     .optional(),
+  /**
+   * Whether the inputs only a paid-for service keeps current are current. `hypercore` false: the gateway's snapshot is
+   * past maxStateAge (relayer and CRE both down, e.g. out of gas), so every HyperCore read reverts and the vault values
+   * read 0. `cre`: "off" (owner's values apply), "fresh", or "stale" (liquidations capped at 0).
+   */
+  freshness: z
+    .object({
+      hypercore: z.boolean().nullable(),
+      cre: z.enum(["off", "fresh", "stale"]).nullable(),
+      creReportAgeSec: z.number().nullable(),
+    })
+    .optional(),
 });
 
 export const historyPointSchema = z.object({

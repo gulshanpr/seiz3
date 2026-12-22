@@ -8,7 +8,7 @@ import { dep } from "@/lib/chain";
 import { useHookQuote } from "@/lib/hook";
 import type { Me } from "@/lib/me";
 import { useWallet } from "@/lib/wallet";
-import { Action, AmountInput, Card, Rows, fmt, useAmount } from "./ui";
+import { Action, AmountInput, Card, Rows, exceeds, fmt, useAmount } from "./ui";
 
 const SLIPPAGE_BPS = 100;
 const FEE = 0.003; // pools without the hook
@@ -70,13 +70,14 @@ export function SwapCard({ me }: { me: Me | undefined }) {
           : "The pool the vault unwinds into. A bot keeps it on HyperCore's price, as arbitrageurs would on mainnet."
       }
     >
-      <div className="grid grid-cols-2 gap-1 rounded-[3px] bg-well p-1">
+      <div className="grid grid-cols-2 gap-1 rounded-[3px] bg-well p-1" role="group" aria-label="Buy or sell">
         {[true, false].map((side) => (
           <button
             key={String(side)}
             type="button"
             onClick={() => setBuy(side)}
-            className={`h-8 rounded-[2px] text-[13px] font-semibold ${
+            aria-pressed={buy === side}
+            className={`h-9 rounded-[2px] text-body font-semibold ${
               buy === side ? (side ? "bg-up/15 text-up" : "bg-down/15 text-down") : "text-muted hover:text-foreground"
             }`}
           >
@@ -84,7 +85,12 @@ export function SwapCard({ me }: { me: Me | undefined }) {
           </button>
         ))}
       </div>
-      <AmountInput amount={amount} unit={buy ? "USDC" : "NVDAx"} max={{ value: buy ? me.usdc : me.nvdax }} />
+      <AmountInput
+        amount={amount}
+        unit={buy ? "USDC" : "NVDAx"}
+        label={buy ? "USDC to spend" : "NVDAx to sell"}
+        max={{ value: buy ? me.usdc : me.nvdax }}
+      />
       <Rows
         rows={[
           ["Pool price", price === 0 ? "not seeded" : `$${price.toFixed(2)}`],
@@ -100,14 +106,14 @@ export function SwapCard({ me }: { me: Me | undefined }) {
           ["Curve fee", `${(fee * 100).toFixed(2)}%${quote && !quote.open ? " (after hours)" : ""}`],
           ["You get about", `${estimate.toLocaleString("en-US", { maximumFractionDigits: buy ? 5 : 2 })} ${buy ? "NVDAx" : "USDC"}`],
           ["Your balance", buy ? `${fmt(me.usdc, 6, 2)} USDC` : `${fmt(me.nvdax, 18)} NVDAx`],
-          ["Stops at price impact", `${SLIPPAGE_BPS / 100}% (partial fill)`],
+          ["Stops at a price move of", `${SLIPPAGE_BPS / 100}% (fills part of it)`],
         ]}
       />
       <Action
         tone={buy ? "up" : "down"}
         label={buy ? "Buy NVDAx" : "Sell NVDAx"}
         onClick={swap}
-        disabled={!amount.value || price === 0}
+        disabled={!amount.value || price === 0 || exceeds(amount, buy ? me.usdc : me.nvdax)}
         className="w-full"
       />
     </Card>

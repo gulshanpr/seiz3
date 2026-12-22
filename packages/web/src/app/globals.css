@@ -20,22 +20,66 @@
   --color-well: #090b0c;
   --color-line: #1b2024;
   --color-line-strong: #283037;
-  --color-muted: #7c878d;
-  --color-faint: #4b555b;
+  /* the border of a text field: 3:1 against panel and well, so an empty input still reads as one */
+  --color-field: #5a666d;
+  /* text tiers against panel / raised: foreground 15:1, muted 7.8:1 / 7.3:1, faint 4.8:1 / 4.5:1 (WCAG AA) */
+  --color-muted: #9ca7ad;
+  --color-faint: #73828b;
   --color-brand: #d4ff3a;
   --color-up: #2ebd85;
   --color-down: #f6465d;
   --color-warn: #f0a92e;
   --color-evm: #4fa3ff;
   --color-core: #a68bff;
+
+  /*
+   * The type scale. Nothing smaller than `micro`, and `micro` only for uppercase labels and tags (capitals read a
+   * size larger than lowercase). Sentences start at `ui`; body copy, buttons and inputs are `body`.
+   */
+  --text-micro: 11px;
+  --text-micro--line-height: 1.4;
+  --text-meta: 12px;
+  --text-meta--line-height: 1.5;
+  --text-ui: 13px;
+  --text-ui--line-height: 1.5;
+  --text-body: 14px;
+  --text-body--line-height: 1.55;
+  --text-lead: 16px;
+  --text-lead--line-height: 1.4;
+  --text-title: 20px;
+  --text-title--line-height: 1.3;
+  --text-display: 24px;
+  --text-display--line-height: 1.2;
+  --text-figure: 32px;
+  --text-figure--line-height: 1.1;
+  --text-hero: 52px;
+  --text-hero--line-height: 1;
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: var(--font-sans), system-ui, sans-serif;
-  font-size: 13px;
-  font-feature-settings: "tnum";
+@layer base {
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans), system-ui, sans-serif;
+    font-size: var(--text-body);
+    line-height: var(--text-body--line-height);
+    font-feature-settings: "tnum";
+  }
+
+  /* one focus ring for every control, in the brand colour, only for keyboard focus */
+  :focus-visible {
+    outline: 2px solid var(--color-brand);
+    outline-offset: 2px;
+  }
+
+  input,
+  textarea {
+    caret-color: var(--color-brand);
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
 }
 
 * {
@@ -48,10 +92,21 @@ body {
 }
 
 @keyframes pulse-dot {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .animate-pulse-dot {
   animation: pulse-dot 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-dot {
+    animation: none;
+  }
 }

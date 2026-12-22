@@ -11,6 +11,8 @@ export const env = z
     FROM_BLOCK: z.coerce.bigint().optional(), // first block of the activity / bad-debt log scan
     // the activity feed's history (eth_getLogs); new blocks are read on RPC_URL, 10 at a time (Alchemy's free tier)
     LOGS_RPC_URL: z.string().url().optional(),
+    // /tx/<hash> when RPC_URL doesn't have the transaction (pruned RPCs): default the chain's public RPC
+    TX_RPC_URL: z.string().url().optional(),
     LOG_PAGE: z.coerce.bigint().default(500n), // blocks per history call: thirdweb serves 1000, the public RPC 500
     LOG_SCAN_MS: z.coerce.number().int().min(0).default(0), // gap between history calls (keyless RPCs rate-limit)
     FEED_CACHE_FILE: z.string().optional(), // default deployments/feed-cache.<NETWORK>.json; none on local

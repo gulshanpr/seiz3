@@ -4,8 +4,11 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { API_URL } from "@/lib/api";
-import { dep, EVM_NAME, GAS } from "@/lib/chain";
+import { dep, EVM_NAME, evmTxUrl, GAS } from "@/lib/chain";
+import { dateTime } from "@/lib/format";
 import { describe } from "./ActivityFeed";
+import { ArrowLeftIcon, ExternalIcon } from "./icons";
+import { CopyButton } from "./interactive";
 import { KV, Panel, Tag } from "./ui";
 
 interface TxViewData {
@@ -66,10 +69,21 @@ function line(e: TxViewData["events"][number], hookFill: boolean): string {
 
 const short = (v: string) => (v.length > 14 ? `${v.slice(0, 6)}…${v.slice(-4)}` : v);
 
+/** How many times the page asks the API before saying it couldn't find the transaction (every 2 s: about 40 s). */
+const RETRIES = 20;
+
+function BackLink() {
+  return (
+    <Link href="/" className="inline-flex items-center gap-1 hover:text-foreground">
+      <ArrowLeftIcon /> Dashboard
+    </Link>
+  );
+}
+
 /** The /tx/<hash> page: the API decodes the tx, with the vault's HyperCore orders beside it. */
 export function TxView() {
   const { hash } = useParams<{ hash: string }>();
-  const { data, error } = useQuery({
+  const { data, error, failureCount, isError } = useQuery({
     queryKey: ["tx", hash],
     queryFn: async (): Promise<TxViewData> => {
       const res = await fetch(`${API_URL}/tx/${hash}`);
@@ -77,15 +91,34 @@ export function TxView() {
       if (!res.ok || "error" in body) throw new Error("error" in body ? body.error : `tx ${res.status}`);
       return body;
     },
-    retry: 20, // a tx just sent can take a few seconds to show up
+    retry: RETRIES, // a tx just sent can take a few seconds to show up
     retryDelay: 2_000,
   });
 
   if (!data) {
+    const basescan = (
+      <a href={evmTxUrl(hash)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline hover:text-foreground">
+        Open it on Basescan <ExternalIcon />
+      </a>
+    );
     return (
-      <p className={`font-mono text-[12px] ${error ? "text-down" : "text-muted"}`}>
-        {error ? String(error.message) : "Loading transaction…"}
-      </p>
+      <Panel title="Transaction" meta={<BackLink />}>
+        <div role="status" className="flex flex-col gap-2 text-ui leading-relaxed">
+          <p className="font-mono break-all text-foreground">{hash}</p>
+          {isError ? (
+            <p className="text-down">
+              Couldn&apos;t load this transaction ({error?.message}). If it was sent just now it may not be indexed yet. {basescan}
+            </p>
+          ) : failureCount > 0 ? (
+            <p className="text-muted">
+              Waiting for the transaction to show up (try {failureCount + 1} of {RETRIES + 1}). A transaction sent a moment
+              ago can take a few seconds. {basescan}
+            </p>
+          ) : (
+            <p className="text-muted">Loading transaction…</p>
+          )}
+        </div>
+      </Panel>
     );
   }
   return (
@@ -96,22 +129,26 @@ export function TxView() {
             Transaction <Tag tone={data.status === "success" ? "up" : "down"}>{data.status}</Tag>
           </>
         }
-        meta={
-          <Link href="/" className="hover:text-foreground">
-            ← dashboard
-          </Link>
-        }
+        meta={<BackLink />}
       >
-        <p className="mb-2 font-mono text-[12px] break-all text-foreground">{data.hash}</p>
+        <div className="mb-2 flex items-start gap-1">
+          <p className="min-w-0 font-mono text-ui break-all text-foreground">{data.hash}</p>
+          <CopyButton value={data.hash} label="Copy transaction hash" />
+        </div>
         <KV
           rows={[
             [
               "Block",
               <span key="block" suppressHydrationWarning>
-                {data.blockNumber} · {new Date(data.timestamp).toLocaleString()}
+                {data.blockNumber} · {dateTime(data.timestamp)}
               </span>,
             ],
-            ["From", <span key="from" className="break-all">{data.from}</span>],
+            [
+              "From",
+              <span key="from" className="inline-flex items-center gap-1 break-all">
+                {data.from} <CopyButton value={data.from} label="Copy sender address" />
+              </span>,
+            ],
             [
               "To",
               <span key="to" className="break-all">
@@ -126,14 +163,14 @@ export function TxView() {
       </Panel>
 
       <Panel title={<span className="text-evm">{EVM_NAME} · events</span>} meta={<span>{data.events.length}</span>} bodyClassName="">
-        {data.events.length === 0 && <p className="px-3 py-4 font-mono text-[12px] text-faint">No events.</p>}
+        {data.events.length === 0 && <p className="px-3 py-4 text-ui text-muted">This transaction emitted no events.</p>}
         <ol className="flex flex-col">
           {data.events.map((e, i) => (
             <li key={i} className="grid gap-x-3 gap-y-0.5 border-b border-line/60 px-3 py-2 last:border-b-0 md:grid-cols-[14rem_1fr]">
-              <span className="font-mono text-[11px] text-faint">
+              <span className="font-mono text-meta text-faint">
                 {e.contract ?? short(e.address)} · <span className="text-muted">{e.name}</span>
               </span>
-              <span className="text-[12px]">{line(e, data.events.some((x) => x.name === "InventoryFill"))}</span>
+              <span className="text-ui">{line(e, data.events.some((x) => x.name === "InventoryFill"))}</span>
             </li>
           ))}
         </ol>
@@ -144,8 +181,8 @@ export function TxView() {
           title={<span className="text-core">HyperCore · orders</span>}
           meta={
             data.hypercoreExplorer && (
-              <a className="hover:text-foreground" href={data.hypercoreExplorer} target="_blank" rel="noreferrer">
-                vault account ↗
+              <a className="inline-flex items-center gap-1 hover:text-foreground" href={data.hypercoreExplorer} target="_blank" rel="noreferrer">
+                Vault account <ExternalIcon />
               </a>
             )
           }
@@ -153,25 +190,25 @@ export function TxView() {
         >
           <ol className="flex flex-col">
             {data.hypercore.map((o) => (
-              <li key={o.cloid} className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line/60 px-3 py-2 text-[12px] last:border-b-0">
-                <Tag tone={o.side === "sell" ? "down" : "up"}>{o.side === "sell" ? "short" : "buy-back"}</Tag>
+              <li key={o.cloid} className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line/60 px-3 py-2 text-ui last:border-b-0">
+                <Tag tone="core">{o.side === "sell" ? "short" : "buy-back"}</Tag>
                 <span>
-                  The vault&apos;s IOC of <span className="font-mono">{o.size}</span> NVDA
+                  The vault&apos;s order for <span className="font-mono">{o.size}</span> NVDA (fills at once, or not at all)
                 </span>
-                <span className={`font-mono text-[11px] ${o.status === "filled" ? "text-up" : "text-warn"}`}>{o.status}</span>
+                <span className={`font-mono text-meta ${o.status === "filled" ? "text-up" : "text-warn"}`}>{o.status}</span>
                 {o.fills.map((f, i) =>
                   data.hypercoreTxExplorer ? (
                     <a
                       key={i}
-                      className="font-mono text-[11px] text-muted hover:text-foreground"
+                      className="inline-flex items-center gap-1 font-mono text-meta text-muted hover:text-foreground"
                       href={`${data.hypercoreTxExplorer}${f.hash}`}
                       target="_blank"
                       rel="noreferrer"
                     >
-                      {f.sz} @ ${f.px} ↗
+                      {f.sz} @ ${f.px} <ExternalIcon />
                     </a>
                   ) : (
-                    <span key={i} className="font-mono text-[11px] text-muted">
+                    <span key={i} className="font-mono text-meta text-muted">
                       {f.sz} @ ${f.px}
                     </span>
                   ),

@@ -87,6 +87,14 @@ export interface ChainRead {
   /** The hook's quote; null without a hook, or while its HyperCore reads fail. */
   hook: HookRead | null;
   core: CoreRead | null; // null while the gateway's snapshot is stale (its reads revert)
+  freshness: FreshnessRead;
+}
+
+/** What goes stale when nobody pays for it: the gateway's HyperCore snapshot (relayer / CRE) and the CRE market report. */
+export interface FreshnessRead {
+  gatewayFresh: boolean | null; // null: the read failed
+  creObservedAt: number | null; // unix seconds of the last CRE report, 0 if none ever landed
+  creMaxAgeSec: number | null; // 0: the feed is off (`cre-off`), the owner's values apply
 }
 
 export interface HookRead {
@@ -207,6 +215,12 @@ export async function readChain(
     );
   }
 
+  calls.push(
+    contract("gateway.fresh", dep.hyperCoreGateway, hyperCoreGatewayAbi, "fresh"),
+    contract("risk.lastReport", dep.riskParams, riskParamsAbi, "lastReport"),
+    contract("risk.maxReportAge", dep.riskParams, riskParamsAbi, "maxReportAge"),
+  );
+
   const results = await aggregate(client, calls);
 
   let i = 0;
@@ -320,12 +334,22 @@ export async function readChain(
         : null;
   }
 
+  const gatewayFresh = optional() as boolean | null;
+  const lastReport = optional() as readonly [boolean, bigint, bigint] | null; // (open, observedAt, hedgeCapacity)
+  const maxReportAge = optional() as number | bigint | null;
+  const freshness: FreshnessRead = {
+    gatewayFresh,
+    creObservedAt: lastReport === null ? null : Number(lastReport[1]),
+    creMaxAgeSec: maxReportAge === null ? null : Number(maxReportAge),
+  };
+
   return {
     blockNumber,
     timestamp,
     markets,
     thinPool,
     hook,
+    freshness,
     vault: {
       inventory,
       confirmedShort,

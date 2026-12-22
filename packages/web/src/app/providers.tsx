@@ -3,6 +3,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import { NotificationSync } from "@/components/Notifications";
+import { WalletPicker } from "@/components/WalletPicker";
 import { WalletProvider } from "@/lib/wallet";
 
 export function Providers({ children }: { children: ReactNode }) {
@@ -15,6 +16,7 @@ export function Providers({ children }: { children: ReactNode }) {
       <WalletProvider>
         <NotificationSync />
         {children}
+        <WalletPicker />
       </WalletProvider>
     </QueryClientProvider>
   );

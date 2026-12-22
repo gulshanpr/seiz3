@@ -8,6 +8,8 @@ import { riskParamsAbi, seiz3HookRemoteAbi } from "@seiz3/shared/abis";
 import { useSnapshot } from "@/lib/api";
 import { dep, EVM_EXPLORER, extraAddresses, HL_ACCOUNT_URL, publicClient } from "@/lib/chain";
 import { nvdax, price } from "@/lib/format";
+import { ArrowRightIcon, ExternalIcon } from "./icons";
+import { CopyButton } from "./interactive";
 import { SoldToTag } from "./OperationCard";
 import { Label, Panel, Tag, type Tone } from "./ui";
 
@@ -47,8 +49,8 @@ function Facts({ rows }: { rows: [ReactNode, ReactNode][] }) {
     <dl className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-4">
       {rows.map(([k, v], i) => (
         <div key={i} className="col-span-2 grid grid-cols-subgrid border-b border-line/70 py-[7px] last:border-b-0">
-          <dt className="text-[12px] text-muted">{k}</dt>
-          <dd className="text-right font-mono text-[12px]">{v}</dd>
+          <dt className="text-ui text-muted">{k}</dt>
+          <dd className="text-right font-mono text-ui">{v}</dd>
         </div>
       ))}
     </dl>
@@ -57,15 +59,18 @@ function Facts({ rows }: { rows: [ReactNode, ReactNode][] }) {
 
 function Addr({ address }: { address: Address }) {
   return (
-    <a
-      href={`${EVM_EXPLORER}/address/${address}`}
-      target="_blank"
-      rel="noreferrer"
-      title="Open on Basescan"
-      className="break-all font-mono text-[12px] text-foreground hover:text-brand"
-    >
-      {address} <span className="text-faint">↗</span>
-    </a>
+    <span className="inline-flex max-w-full items-start gap-1">
+      <a
+        href={`${EVM_EXPLORER}/address/${address}`}
+        target="_blank"
+        rel="noreferrer"
+        title="Open on Basescan"
+        className="min-w-0 break-all font-mono text-ui text-foreground hover:text-brand"
+      >
+        {address} <ExternalIcon className="size-3 text-faint" />
+      </a>
+      <CopyButton value={address} label="Copy address" />
+    </span>
   );
 }
 
@@ -86,7 +91,7 @@ function LtvScale({ ltv, lltv, badAt }: { ltv: number; lltv: number; badAt: numb
     <div className="flex flex-col gap-2">
       <div className="relative pt-5">
         <div
-          className="absolute top-0 -translate-x-1/2 whitespace-nowrap font-mono text-[10px] text-foreground"
+          className="absolute top-0 -translate-x-1/2 whitespace-nowrap font-mono text-micro text-foreground"
           style={{ left: `${Math.min(92, Math.max(8, ltv * 100))}%` }}
         >
           this loan {pct(ltv)}
@@ -98,7 +103,7 @@ function LtvScale({ ltv, lltv, badAt }: { ltv: number; lltv: number; badAt: numb
           <div className="flex-1 bg-down/60" />
         </div>
       </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[10px] text-muted">
+      <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-micro text-muted">
         <span className="flex items-center gap-1.5">
           <span className="size-2 rounded-[1px] bg-up/50" />
           safe · 0–{pct(lltv, 0)}
@@ -139,7 +144,7 @@ function Example({ lltv, px }: { lltv: number; px: number | null }) {
         ]}
       />
       <LtvScale ltv={ltv} lltv={lltv} badAt={1 / lif} />
-      <p className="text-[12px] text-muted">
+      <p className="text-ui text-muted">
         Below {price(badPx)} the stock is worth less than the debt plus the liquidator&apos;s {pct(lif - 1)} bonus. No
         liquidator can repay it all, and the lenders take the loss.
       </p>
@@ -147,8 +152,14 @@ function Example({ lltv, px }: { lltv: number; px: number | null }) {
   );
 }
 
+/** The live snapshot, or nothing: the recorded example shown while it loads isn't a live price to quote. */
+function useLiveSnapshot() {
+  const { data, isPlaceholderData } = useSnapshot();
+  return isPlaceholderData ? undefined : data;
+}
+
 function Lending() {
-  const { data } = useSnapshot();
+  const data = useLiveSnapshot();
   const params = useParams();
   const rows = MARKETS.map((m) => {
     const live = data?.markets.find((x) => x.name === m.key);
@@ -159,11 +170,11 @@ function Lending() {
   const c = rows.find((m) => m.key === "C_seiz3");
 
   return (
-    <Panel title="1 · Lending: LTV and LLTV" meta={<span>Morpho Blue</span>} bodyClassName="grid gap-4 p-3 lg:grid-cols-2">
-      <div className="flex min-w-0 flex-col gap-3 text-[13px] leading-relaxed">
+    <Panel doc title="1 · LTV and LLTV" meta={<span>Morpho Blue</span>} bodyClassName="grid gap-5 p-4 lg:grid-cols-2">
+      <div className="flex min-w-0 flex-col gap-3 text-body leading-relaxed">
         <p>
           <span className="font-mono text-brand">LTV</span> (loan-to-value) is where a loan stands now:{" "}
-          <span className="font-mono text-[12px]">debt ÷ (collateral × price)</span>. It rises when the borrower takes
+          <span className="font-mono text-ui">debt ÷ (collateral × price)</span>. It rises when the borrower takes
           more, when interest accrues, or when the price falls.
         </p>
         <p>
@@ -172,7 +183,7 @@ function Lending() {
           a discount, the liquidator&apos;s bonus.
         </p>
         <p className="text-muted">
-          Liquidation price = <span className="font-mono text-[12px]">debt ÷ (collateral × LLTV)</span>. On Morpho you
+          Liquidation price = <span className="font-mono text-ui">debt ÷ (collateral × LLTV)</span>. On Morpho you
           can borrow right up to the LLTV, with no lower borrowing limit as on Aave, so interest alone can tip a full
           loan over. That&apos;s what the Try it page does.
         </p>
@@ -181,8 +192,8 @@ function Lending() {
 
       <div className="flex min-w-0 flex-col gap-3">
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[460px] text-left text-[12px]">
-            <thead className="font-mono text-[10px] uppercase">
+          <table className="w-full min-w-[460px] text-left text-ui">
+            <thead className="font-mono text-micro uppercase">
               <tr>
                 <th className={TH}>Market</th>
                 <th className={`${TH} text-right`}>LLTV</th>
@@ -211,7 +222,7 @@ function Lending() {
             </tbody>
           </table>
         </div>
-        <div className="rounded-[3px] border border-line bg-well p-3 text-[12px] leading-relaxed text-muted">
+        <div className="rounded-[3px] border border-line bg-well p-3 text-ui leading-relaxed text-muted">
           <p>
             <span className="text-foreground">Bonus</span> is Morpho&apos;s liquidation incentive, set by the LLTV:{" "}
             <span className="font-mono">min(15%, 1 ÷ (1 − 0.3 × (1 − LLTV)) − 1)</span>. A lower LLTV pays a bigger
@@ -223,7 +234,7 @@ function Lending() {
             {bps(params.data?.risk.minDiscountBps)} discount.
           </p>
         </div>
-        <div className="rounded-[3px] border border-warn/30 bg-warn/5 p-3 text-[12px] leading-relaxed text-muted">
+        <div className="rounded-[3px] border border-warn/30 bg-warn/5 p-3 text-ui leading-relaxed text-muted">
           <span className="text-warn">Why it matters after the bell:</span> NYSE closes, but NVDAx keeps trading
           on-chain in thin pools. A weekend price gap pushes loans past the LLTV when nobody can sell the stock at a
           fair price. Market A&apos;s liquidator dumps it and creates bad debt. Seiz3 hedges the stock on HyperCore
@@ -243,15 +254,15 @@ function Moves({ moves }: { moves: Move[] }) {
     <ol className="flex flex-col">
       {moves.map((m, i) => (
         <li key={i} className="grid grid-cols-[16px_minmax(0,1fr)] gap-x-2 border-b border-line/70 py-2 last:border-b-0">
-          <span className="font-mono text-[11px] text-brand">{i + 1}</span>
+          <span className="font-mono text-meta text-brand">{i + 1}</span>
           <div className="flex min-w-0 flex-col gap-0.5">
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[12px]">
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-ui">
               <span>{m.from}</span>
-              <span className="text-faint">→</span>
+              <ArrowRightIcon className="size-3 text-faint" />
               <span>{m.to}</span>
               <Tag>{m.token}</Tag>
             </div>
-            <span className="text-[12px] text-muted">{m.note}</span>
+            <span className="text-ui text-muted">{m.note}</span>
           </div>
         </li>
       ))}
@@ -280,9 +291,9 @@ function Flow({
     <div className="flex min-w-0 flex-col gap-3 rounded-[3px] border border-line bg-well p-3">
       <div className="flex flex-wrap items-center gap-2">
         {tag}
-        <span className="text-[13px] font-semibold">{title}</span>
+        <span className="text-body font-semibold">{title}</span>
       </div>
-      <p className="text-[12px] leading-relaxed text-muted">{who}</p>
+      <p className="text-ui leading-relaxed text-muted">{who}</p>
       <div>
         <Label>Token moves · all in one transaction</Label>
         <Moves moves={moves} />
@@ -295,7 +306,7 @@ function Flow({
         <Label>Terms</Label>
         <Facts rows={terms} />
       </div>
-      {now && <p className="font-mono text-[11px] text-faint">Now: {now}</p>}
+      {now && <p className="text-meta text-muted">Now: {now}</p>}
     </div>
   );
 }
@@ -322,7 +333,7 @@ const HOLDERS: { name: string; tone: Tone; tag: string; text: string }[] = [
 ];
 
 function Unwinding() {
-  const { data } = useSnapshot();
+  const data = useLiveSnapshot();
   const params = useParams();
   const risk = params.data?.risk;
   const s = params.data?.settings ?? undefined;
@@ -340,18 +351,19 @@ function Unwinding() {
 
   return (
     <Panel
-      title="2 · Selling the seized stock: who holds the funds"
+      doc
+      title="2 · Who holds the funds"
       meta={<span>Uniswap v4</span>}
-      bodyClassName="flex flex-col gap-4 p-3"
+      bodyClassName="flex flex-col gap-4 p-4"
     >
       <div className="grid gap-2 md:grid-cols-3">
         {HOLDERS.map((h) => (
           <div key={h.name} className="flex flex-col gap-2 rounded-[3px] border border-line bg-well p-3">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-[12px]">{h.name}</span>
+              <span className="font-mono text-ui">{h.name}</span>
               <Tag tone={h.tone}>{h.tag}</Tag>
             </div>
-            <p className="text-[12px] leading-relaxed text-muted">{h.text}</p>
+            <p className="text-ui leading-relaxed text-muted">{h.text}</p>
           </div>
         ))}
       </div>
@@ -377,7 +389,7 @@ function Unwinding() {
             ["Vault", "−NVDAx, +USDC"],
             ["Buyer", "+NVDAx, −USDC"],
             ["PoolManager, hook", "unchanged"],
-            ["Curve liquidity", <span key="c" className="text-up">not used</span>],
+            ["Curve liquidity", "not used"],
           ]}
           terms={[
             ["Price", `HyperCore oracle + ${bps(s?.spreadOpenBps)} open / ${bps(s?.spreadClosedBps)} closed`],
@@ -403,7 +415,7 @@ function Unwinding() {
             ["Vault", "−NVDAx, +USDC"],
             ["Sold NVDAx", "stays in the PoolManager, owned by the LPs"],
             ["Hook", "unchanged (it doesn't fill sells)"],
-            ["Curve liquidity", <span key="c" className="text-warn">used</span>],
+            ["Curve liquidity", "used"],
           ]}
           terms={[
             ["Price", `the curve's, ${pips(s?.feeOpen)} LP fee, price impact capped at ${bps(risk?.maxImpactBps)}`],
@@ -415,8 +427,8 @@ function Unwinding() {
       </div>
 
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[560px] text-left text-[12px]">
-          <thead className="font-mono text-[10px] uppercase">
+        <table className="w-full min-w-[560px] text-left text-ui">
+          <thead className="font-mono text-micro uppercase">
             <tr>
               <th className={TH}>Sale</th>
               <th className={TH}>Stock before</th>
@@ -433,7 +445,7 @@ function Unwinding() {
               <td className={TD}>Vault</td>
               <td className={TD}>Buyer</td>
               <td className={TD}>Vault</td>
-              <td className={`${TD} text-up`}>Not used</td>
+              <td className={TD}>Not used</td>
             </tr>
             <tr className="border-t border-line/60">
               <td className={TD}>
@@ -442,13 +454,13 @@ function Unwinding() {
               <td className={TD}>Vault</td>
               <td className={TD}>PoolManager (the LPs&apos; reserves)</td>
               <td className={TD}>Vault</td>
-              <td className={`${TD} text-warn`}>Used</td>
+              <td className={TD}>Used</td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <p className="rounded-[3px] border border-line bg-well p-3 text-[12px] leading-relaxed text-muted">
+      <p className="rounded-[3px] border border-line bg-well p-3 text-ui leading-relaxed text-muted">
         <span className="text-foreground">After either sale</span> the vault queues a reduce-only buy on HyperCore (
         <span className="font-mono">HyperCoreGateway.placeOrder</span>), the relayer places it from the hedge account,
         and the keeper&apos;s <span className="font-mono">syncHedge</span> confirms it. No other sale can happen until
@@ -495,9 +507,9 @@ const CALLS: { actor: string; calls: string[]; why: string }[] = [
     why: "Places the vault's orders, reports the position back",
   },
   {
-    actor: "Chainlink CRE",
-    calls: ["HyperCoreGateway.onReport", "RiskParams.onReport"],
-    why: "Independent snapshots of the hedge account; market hours",
+    actor: "Market feed",
+    calls: ["RiskParams.setMarketOpen", "RiskParams.setParams"],
+    why: "Market hours from the NYSE calendar; caps a liquidation at what HyperCore's book can hedge",
   },
   {
     actor: "Pool bot",
@@ -513,9 +525,9 @@ const CALLS: { actor: string; calls: string[]; why: string }[] = [
 
 function Calls() {
   return (
-    <Panel title="3 · Who calls what" bodyClassName="overflow-x-auto px-3 pb-2">
-      <table className="w-full min-w-[640px] text-left text-[12px]">
-        <thead className="font-mono text-[10px] uppercase">
+    <Panel doc title="3 · Who calls what" bodyClassName="overflow-x-auto px-4 pb-2">
+      <table className="w-full min-w-[640px] text-left text-ui">
+        <thead className="font-mono text-micro uppercase">
           <tr>
             <th className={TH}>Who</th>
             <th className={TH}>Calls</th>
@@ -525,8 +537,8 @@ function Calls() {
         <tbody>
           {CALLS.map((c) => (
             <tr key={c.actor} className="border-t border-line/60">
-              <td className={`${TD} whitespace-nowrap`}>{c.actor}</td>
-              <td className={`${TD} font-mono text-[11px]`}>
+              <td className={`${TD} w-[160px]`}>{c.actor}</td>
+              <td className={`${TD} font-mono text-meta`}>
                 {c.calls.map((l) => (
                   <div key={l}>{l}</div>
                 ))}
@@ -547,11 +559,11 @@ function Contracts() {
     ["Seiz3VaultRemote", dep.vault, "ERC-4626 vault (abUSDC): liquidates, hedges, unwinds"],
     ["Seiz3HookRemote", dep.hook, "Uniswap v4 hook on the vault's pool"],
     ["HyperCoreGateway", dep.hyperCoreGateway, "The vault's orders out, HyperCore snapshots in"],
-    ["RiskParams", dep.riskParams, "Limits, market hours (CRE)"],
+    ["RiskParams", dep.riskParams, "Limits, market hours"],
     ["PoolSeeder", extraAddresses.poolSeeder, "Owns the LP positions; the pool bot's swaps"],
     ["NaiveLiquidator", extraAddresses.naiveLiquidator, "Market A's liquidator"],
     ["Faucet", dep.faucet, "Test tokens for Try it"],
-    ["NVDAx", dep.nvdax, "Mock tokenised NVDA"],
+    ["NVDAx", dep.nvdax, "Mock tokenized NVDA"],
     ["USDC", dep.usdc, "Mock USDC"],
     ["Uniswap v4 PoolManager", dep.poolManager, "Official"],
     ["Swap router", dep.swapRouter, "v4 PoolSwapTest"],
@@ -559,14 +571,14 @@ function Contracts() {
     ["Market A oracle", dep.markets?.A_naive.oracle, ""],
     ["Market B oracle", dep.markets?.B_conservative.oracle, ""],
     ["Market C oracle", dep.markets?.C_seiz3.oracle, ""],
-    ["Chainlink CRE forwarder", extraAddresses.creForwarder, "Delivers CRE reports"],
     ["Relayer / hedge account", dep.hedgeAccount, "Holds the short on HyperCore"],
   ];
   return (
     <Panel
+      doc
       title="4 · Contracts"
       meta={<span>Base Sepolia · {dep.chainId}</span>}
-      bodyClassName="flex flex-col gap-3 px-3 pb-3"
+      bodyClassName="flex flex-col gap-3 px-4 pb-4"
     >
       <dl className="flex flex-col">
         {rows
@@ -576,14 +588,14 @@ function Contracts() {
               key={name}
               className="grid gap-x-4 gap-y-0.5 border-b border-line/70 py-2 last:border-b-0 md:grid-cols-[200px_minmax(0,1fr)_minmax(0,1fr)]"
             >
-              <dt className="text-[12px]">{name}</dt>
+              <dt className="text-ui">{name}</dt>
               <dd className="min-w-0">
                 <Addr address={address} />
               </dd>
-              <dd className="text-[12px] text-muted">
+              <dd className="text-ui text-muted">
                 {name === "Relayer / hedge account" ? (
-                  <a href={HL_ACCOUNT_URL} target="_blank" rel="noreferrer" className="hover:text-foreground">
-                    {note} ↗
+                  <a href={HL_ACCOUNT_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:text-foreground">
+                    {note} <ExternalIcon />
                   </a>
                 ) : (
                   note
@@ -592,7 +604,7 @@ function Contracts() {
             </div>
           ))}
       </dl>
-      <p className="text-[12px] leading-relaxed text-muted">
+      <p className="text-ui leading-relaxed text-muted">
         Pools: the vault&apos;s USDC/NVDAx pool (fee set by the hook on every swap, tick spacing {dep.poolKey.tickSpacing},
         hook {dep.poolKey.hooks.slice(0, 6)}…{dep.poolKey.hooks.slice(-4)}), and market A&apos;s own pool (0.05% fee, no
         hook), so the naive dump never moves the vault&apos;s pool.
@@ -613,16 +625,16 @@ const SECTIONS = [
 export function HowItWorks() {
   return (
     <div className="flex flex-col gap-2 pb-20">
-      <section className="flex flex-col gap-2 rounded-[3px] border border-line bg-panel p-4 shadow-[inset_0_2px_0_var(--color-brand)]">
-        <h1 className="text-[18px] font-semibold tracking-tight">How Seiz3 works</h1>
-        <p className="max-w-[760px] text-[13px] leading-relaxed text-muted">
-          A Morpho loan backed by tokenised NVDA goes past its limit. Instead of dumping the stock, the Seiz3 vault buys
+      <section className="flex flex-col gap-2 rounded-[3px] border border-brand/40 bg-panel p-4 sm:p-5">
+        <h1 className="text-display font-semibold tracking-tight">How Seiz3 works</h1>
+        <p className="max-w-[72ch] text-body leading-relaxed text-muted">
+          A Morpho loan backed by tokenized NVDA goes past its limit. Instead of dumping the stock, the Seiz3 vault buys
           it, shorts the same amount on HyperCore so a price move can&apos;t hurt it, and sells it back through a Uniswap
           v4 hook.
         </p>
-        <nav className="flex flex-wrap gap-x-4 gap-y-1 pt-1 font-mono text-[11px]">
+        <nav aria-label="On this page" className="flex flex-wrap gap-x-5 gap-y-1 pt-1 text-ui">
           {SECTIONS.map((s, i) => (
-            <a key={s.id} href={`#${s.id}`} className="text-muted hover:text-brand">
+            <a key={s.id} href={`#${s.id}`} className="inline-flex min-h-8 items-center gap-1.5 text-muted hover:text-brand">
               <span className="text-brand">{i + 1}</span> {s.label}
             </a>
           ))}

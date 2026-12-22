@@ -5,9 +5,11 @@ import { erc20Abi, maxUint256 } from "viem";
 import type { Operation } from "@seiz3/shared";
 import { iMorphoAbi } from "@seiz3/shared/abis";
 import { CHAIN_LABEL, dep, GAS } from "@/lib/chain";
-import { nvdax, shortHash, usd } from "@/lib/format";
+import { nvdax, shortHash, until, usd } from "@/lib/format";
+import { useNow } from "@/lib/now";
 import type { Me } from "@/lib/me";
-import { useWallet } from "@/lib/wallet";
+import { useWallet, walletError } from "@/lib/wallet";
+import { ArrowLeftIcon, ArrowRightIcon, CheckIcon } from "../icons";
 import { Label, Meter, Panel, TxLink } from "../ui";
 import { DUST, maxBorrow, secondsLeft, STEPS, tipOverSec, type Journey, type Role, type StepKey } from "./journey";
 import { Action, AmountInput, fmt, useAmount } from "./ui";
@@ -17,51 +19,54 @@ import { FaucetStatus, useFaucet } from "./WalletPanel";
 type Go = (step?: StepKey) => void;
 
 /**
- * The borrower's steps as tabs: done, the next one, still to come. Any of them opens in the card below; `current` is
- * where the wallet actually is, `selected` the one on show.
+ * The borrower's steps, in order: done, the next one, still to come. Any of them opens in the card below; `current`
+ * is where the wallet actually is, `selected` the one on show. A list of buttons (not tabs): each says its state.
  */
 export function Progress({ current, selected, onSelect }: { current: StepKey; selected: StepKey; onSelect: Go }) {
   // while the wallet is read, only "connect" is known to be done
   const done = current === "done" ? STEPS.length : current === "loading" ? 1 : STEPS.findIndex((s) => s.key === current);
   return (
-    <div
-      role="tablist"
+    <ol
       aria-label="Steps"
       className="grid grid-cols-3 gap-px overflow-hidden rounded-[3px] border border-line bg-line sm:grid-cols-6"
     >
       {STEPS.map((s, i) => {
         const next = s.key === current;
         const open = s.key === selected;
+        const state = i < done ? "done" : next ? "your next step" : "to come";
         return (
-          <button
-            key={s.key}
-            type="button"
-            role="tab"
-            aria-selected={open}
-            onClick={() => onSelect(s.key)}
-            className={`flex items-center gap-2 px-3 py-2.5 text-left transition-colors ${
-              open ? "bg-raised shadow-[inset_0_2px_0_var(--color-brand)]" : "bg-panel hover:bg-raised/60"
-            }`}
-          >
-            <span
-              className={`grid size-5 shrink-0 place-items-center rounded-full font-mono text-[10px] font-semibold ${
-                i < done ? "bg-up/15 text-up" : next ? "bg-brand text-black" : "bg-foreground/6 text-faint"
+          <li key={s.key} className="flex">
+            <button
+              type="button"
+              aria-current={open ? "step" : undefined}
+              onClick={() => onSelect(s.key)}
+              className={`flex min-h-12 w-full items-center gap-2 px-3 py-2.5 text-left transition-colors ${
+                open ? "bg-raised shadow-[inset_0_2px_0_var(--color-brand)]" : "bg-panel hover:bg-raised/60"
               }`}
             >
-              {i < done ? "✓" : i + 1}
-            </span>
-            <span
-              className={`truncate text-[12px] ${open ? "font-medium text-foreground" : i < done || next ? "text-muted" : "text-faint"}`}
-            >
-              {s.label}
-            </span>
-            {next && !open && (
-              <span className="ml-auto hidden font-mono text-[9px] tracking-[0.08em] text-brand uppercase md:inline">next</span>
-            )}
-          </button>
+              <span
+                className={`grid size-5 shrink-0 place-items-center rounded-full font-mono text-micro font-semibold ${
+                  i < done ? "bg-up/15 text-up" : next ? "bg-brand text-black" : "bg-foreground/6 text-faint"
+                }`}
+              >
+                {i < done ? <CheckIcon className="size-3" /> : i + 1}
+              </span>
+              <span
+                className={`truncate text-ui ${open ? "font-medium text-foreground" : i < done || next ? "text-muted" : "text-faint"}`}
+              >
+                {s.label}
+                <span className="sr-only">, {state}</span>
+              </span>
+              {next && !open && (
+                <span className="ml-auto hidden font-mono text-micro tracking-[0.08em] text-brand uppercase md:inline" aria-hidden>
+                  next
+                </span>
+              )}
+            </button>
+          </li>
         );
       })}
-    </div>
+    </ol>
   );
 }
 
@@ -70,13 +75,13 @@ function Body({ title, why, then, children }: { title: ReactNode; why: ReactNode
   return (
     <>
       <div className="flex flex-col gap-1.5">
-        <h3 className="text-[19px] font-semibold tracking-tight">{title}</h3>
-        <p className="max-w-[62ch] text-[13px] leading-relaxed text-muted">{why}</p>
+        <h3 className="text-title font-semibold tracking-tight">{title}</h3>
+        <p className="max-w-[68ch] text-body leading-relaxed text-muted">{why}</p>
       </div>
-      {children && <div className="flex max-w-[480px] flex-col gap-2.5">{children}</div>}
+      {children && <div className="flex max-w-[520px] flex-col gap-3">{children}</div>}
       {then && (
-        <p className="flex items-baseline gap-2 border-t border-line pt-3 text-[12px] text-faint">
-          <Label className="text-faint">Then</Label>
+        <p className="flex items-baseline gap-2 border-t border-line pt-3 text-ui text-muted">
+          <Label>Then</Label>
           <span>{then}</span>
         </p>
       )}
@@ -85,21 +90,22 @@ function Body({ title, why, then, children }: { title: ReactNode; why: ReactNode
 }
 
 /** A small text button for the way out of a step, kept apart from its main action. */
-function Aside({ label, onClick, disabled }: { label: string; onClick: () => void; disabled?: boolean }) {
+function Aside({ label, onClick, disabled, arrow }: { label: string; onClick: () => void; disabled?: boolean; arrow?: boolean }) {
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="self-start font-mono text-[11px] text-muted underline-offset-2 hover:text-foreground hover:underline disabled:cursor-not-allowed disabled:text-faint"
+      className="inline-flex min-h-8 items-center gap-1.5 self-start text-ui text-muted underline-offset-4 hover:text-foreground hover:underline disabled:cursor-not-allowed disabled:text-faint"
     >
       {label}
+      {arrow && <ArrowRightIcon />}
     </button>
   );
 }
 
 function Warn({ children }: { children: ReactNode }) {
-  return <p className="rounded-[3px] border border-warn/30 bg-warn/5 px-3 py-2 text-[12px] text-warn">{children}</p>;
+  return <p className="rounded-[3px] border border-warn/30 bg-warn/5 px-3 py-2 text-ui text-warn">{children}</p>;
 }
 
 const priceUsd = (me: Me) => Number(me.market.price / 10n ** 18n) / 1e6;
@@ -132,9 +138,27 @@ const PREVIEW: Record<"faucet" | "deposit" | "borrow" | "liquidate" | "unwind", 
 /** The way into the wallet: install, connect, or switch network. */
 function ConnectAction() {
   const { hasWallet, address, connect, switchChain } = useWallet();
+  const [error, setError] = useState<string | null>(null);
   if (!hasWallet) return <Warn>Install MetaMask or Rabby, then reload this page.</Warn>;
-  if (address === null) return <Action label="Connect wallet" onClick={connect} />;
-  return <Action label={`Switch to ${CHAIN_LABEL}`} onClick={switchChain} />;
+  // a wallet that says no should say why, not leave a button that does nothing
+  const run = (fn: () => Promise<void>) => async () => {
+    setError(null);
+    try {
+      await fn();
+    } catch (e) {
+      setError(walletError(e));
+    }
+  };
+  return (
+    <div className="flex flex-col items-start gap-2">
+      {address === null ? (
+        <Action label="Connect wallet" onClick={run(connect)} />
+      ) : (
+        <Action label={`Switch to ${CHAIN_LABEL}`} onClick={run(switchChain)} />
+      )}
+      {error && <Warn>{error}</Warn>}
+    </div>
+  );
 }
 
 function ConnectStep({ go }: { go: Go }) {
@@ -143,7 +167,11 @@ function ConnectStep({ go }: { go: Go }) {
   if (address !== null && onChain) {
     return (
       <Body
-        title={<span className="text-up">Wallet connected ✓</span>}
+        title={
+          <span className="inline-flex items-center gap-2 text-up">
+            Wallet connected <CheckIcon className="size-4" />
+          </span>
+        }
         why={`You're connected as ${shortHash(address)} on ${CHAIN_LABEL}. To use another account, switch it in your wallet and this page follows.`}
       >
         <Action label="Go to your next step" onClick={() => go()} />
@@ -165,6 +193,7 @@ function ConnectStep({ go }: { go: Go }) {
 
 function FaucetStep({ me, onRole }: { me: Me; onRole: (r: Role) => void }) {
   const faucet = useFaucet(me);
+  const now = useNow();
   const why =
     me.nvdax > 0n && me.hype === 0n
       ? `You have NVDAx but no ${GAS} to pay gas with. The faucet sends some, with more NVDAx and USDC.`
@@ -174,7 +203,7 @@ function FaucetStep({ me, onRole }: { me: Me; onRole: (r: Role) => void }) {
       {faucet.deployed ? (
         <>
           <Action
-            label={faucet.waitUntil ? `Next drip ${new Date(faucet.waitUntil * 1000).toLocaleString()}` : "Get test tokens"}
+            label={faucet.waitUntil ? `Next drip ${now === null ? "later" : until(faucet.waitUntil * 1000, now)}` : "Get test tokens"}
             onClick={faucet.drip}
             disabled={faucet.disabled}
           />
@@ -184,7 +213,7 @@ function FaucetStep({ me, onRole }: { me: Me; onRole: (r: Role) => void }) {
         <Warn>No faucet on this network yet.</Warn>
       )}
       {faucet.waitUntil > 0 && me.usdc > 0n && me.hype > 0n && (
-        <Aside label="Or buy NVDAx with your USDC as a Buyer →" onClick={() => onRole("buyer")} />
+        <Aside label="Or buy NVDAx with your USDC as a Buyer" arrow onClick={() => onRole("buyer")} />
       )}
     </Body>
   );
@@ -236,13 +265,13 @@ function DepositStep({ me, go }: { me: Me; go: Go }) {
       }
       then={then}
     >
-      <div className="flex items-baseline justify-between font-mono text-[11px] text-faint">
-        <span>Amount (empty = all)</span>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 text-meta text-muted">
+        <span>Amount (leave empty for all of it)</span>
         <span>
           wallet {fmt(me.nvdax, 18)} NVDAx · ~${((Number(me.nvdax) / 1e18) * priceUsd(me)).toFixed(2)}
         </span>
       </div>
-      <AmountInput amount={amount} unit="NVDAx" max={{ value: me.nvdax }} />
+      <AmountInput amount={amount} unit="NVDAx" label="NVDAx to deposit as collateral" max={{ value: me.nvdax }} />
       <Action
         label={amount.text.trim() === "" ? `Deposit all ${fmt(me.nvdax, 18)} NVDAx` : `Deposit ${amount.text.trim()} NVDAx`}
         onClick={deposit}
@@ -307,17 +336,22 @@ function BorrowStep({ me, go, onRole }: { me: Me; go: Go; onRole: (r: Role) => v
       }
       then={then}
     >
-      <div className="flex items-baseline justify-between font-mono text-[11px] text-faint">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 text-meta text-muted">
         <span>
           collateral {fmt(p.collateral, 18)} NVDAx @ ${priceUsd(me).toFixed(2)}
         </span>
         <span>max {fmt(max, 6, 2)} USDC</span>
       </div>
-      <AmountInput amount={amount} unit="USDC" max={{ value: max }} />
+      <AmountInput
+        amount={amount}
+        unit="USDC"
+        label="USDC to borrow"
+        max={{ value: max, over: `More than you can borrow: at most ${fmt(max, 6, 2)} USDC` }}
+      />
       <Action
         label={amount.text.trim() === "" ? `Borrow max ${fmt(max, 6, 2)} USDC` : `Borrow ${amount.text.trim()} USDC`}
         onClick={borrow}
-        disabled={value === null || value === 0n}
+        disabled={value === null || value === 0n || value > max}
       />
       {max === 0n && me.market.liquidity <= 0n && (
         <Warn>
@@ -330,7 +364,7 @@ function BorrowStep({ me, go, onRole }: { me: Me; go: Go; onRole: (r: Role) => v
       )}
       {leftover && (
         <>
-          <p className="text-[12px] text-muted">
+          <p className="text-ui text-muted">
             Morpho left you this collateral after your last liquidation, plus {fmt(p.debt, 6, 6)} USDC of rounding debt.
             Borrow against it again, or repay that dust to withdraw it.
           </p>
@@ -366,11 +400,11 @@ function LoanMeter({ me, over }: { me: Me; over: boolean }) {
       <div className="flex items-end justify-between gap-4">
         <div className="flex flex-col gap-1">
           <Label>Loan-to-value / limit</Label>
-          <p className={`font-mono text-[24px] leading-none font-semibold ${tone}`}>
-            {(p.ltv * 100).toFixed(2)}%<span className="text-[14px] font-normal text-faint"> / {(lltv * 100).toFixed(0)}%</span>
+          <p className={`font-mono text-display leading-none font-semibold ${tone}`}>
+            {(p.ltv * 100).toFixed(2)}%<span className="text-body font-normal text-faint"> / {(lltv * 100).toFixed(0)}%</span>
           </p>
         </div>
-        <div className="flex flex-col items-end gap-1 font-mono text-[12px]">
+        <div className="flex flex-col items-end gap-1 font-mono text-ui">
           <Label>Debt</Label>
           <span>{fmt(p.debt, 6, 4)} USDC</span>
         </div>
@@ -464,10 +498,10 @@ function LiquidateStep({ me, journey, readAt, go }: { me: Me; journey: Journey; 
         then={then}
       >
         <div className="flex items-baseline gap-3">
-          <span className={`font-mono text-[34px] leading-none font-semibold ${leftNow < 60 ? "text-warn" : "text-foreground"}`}>
+          <span className={`font-mono text-figure leading-none font-semibold ${leftNow < 60 ? "text-warn" : "text-foreground"}`}>
             ~{leftNow < 120 ? `${leftNow} s` : `${Math.ceil(leftNow / 60)} min`}
           </span>
-          <span className="text-[12px] text-muted">until it crosses the limit, at today&apos;s price</span>
+          <span className="text-ui text-muted">until it crosses the limit, at today&apos;s price</span>
         </div>
         <LoanMeter me={me} over={false} />
         <Aside label="Changed your mind? Repay the loan" onClick={() => void repay()} />
@@ -497,13 +531,13 @@ function Check({ state, children, link }: { state: "done" | "now" | "wait"; chil
   return (
     <li className="flex items-baseline gap-3 py-2">
       <span
-        className={`grid size-5 shrink-0 place-items-center self-center rounded-full font-mono text-[10px] font-semibold ${
+        className={`grid size-5 shrink-0 place-items-center self-center rounded-full font-mono text-micro font-semibold ${
           state === "done" ? "bg-up/15 text-up" : state === "now" ? "bg-brand/15 text-brand" : "bg-foreground/6 text-faint"
         }`}
       >
-        {state === "done" ? "✓" : state === "now" ? <span className="size-1.5 rounded-full bg-brand animate-pulse-dot" /> : "·"}
+        {state === "done" ? <CheckIcon className="size-3" /> : state === "now" ? <span className="size-1.5 rounded-full bg-brand animate-pulse-dot" /> : "·"}
       </span>
-      <span className={`min-w-0 flex-1 text-[13px] ${state === "wait" ? "text-faint" : ""}`}>{children}</span>
+      <span className={`min-w-0 flex-1 text-body ${state === "wait" ? "text-muted" : ""}`}>{children}</span>
       {link}
     </li>
   );
@@ -533,7 +567,15 @@ function UnwindStep({
   const toBuyer = soldToBuyer(op, operations);
   return (
     <Body
-      title={finished ? <span className="text-up">Your stock was sold ✓</span> : "Watch the vault sell your stock"}
+      title={
+        finished ? (
+          <span className="inline-flex items-center gap-2 text-up">
+            Your stock was sold <CheckIcon className="size-4" />
+          </span>
+        ) : (
+          "Watch the vault sell your stock"
+        )
+      }
       why={
         finished
           ? `All the NVDAx from ${op.id} is sold and the vault's HyperCore short is closed.`
@@ -572,7 +614,11 @@ function DoneStep({ op, operations, journey }: { op: Operation; operations: Oper
   const toBuyer = soldToBuyer(op, operations);
   return (
     <Body
-      title={<span className="text-up">Round complete ✓</span>}
+      title={
+        <span className="inline-flex items-center gap-2 text-up">
+          Round complete <CheckIcon className="size-4" />
+        </span>
+      }
       why={`The vault sold all ${nvdax(op.nvdax).toFixed(4)} NVDAx it took from your loan${
         toBuyer ? ", part of it straight to a buyer through the Uniswap v4 hook," : ""
       } and bought back its HyperCore short. Morpho's lenders were repaid in full, and you kept the USDC.`}
@@ -653,8 +699,8 @@ export function NextStep({
             <span>all steps done</span>
           ) : null
         ) : (
-          <button type="button" onClick={() => go()} className="normal-case text-brand hover:underline">
-            ← back to your next step
+          <button type="button" onClick={() => go()} className="inline-flex items-center gap-1 normal-case text-brand hover:underline">
+            <ArrowLeftIcon /> Back to your next step
           </button>
         )
       }

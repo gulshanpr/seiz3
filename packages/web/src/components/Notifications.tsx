@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useCachedSnapshot } from "@/lib/api";
 import { CHAIN_LABEL, EVM_NAME } from "@/lib/chain";
-import { shortHash } from "@/lib/format";
+import { shortHash, when } from "@/lib/format";
+import { useNow } from "@/lib/now";
 import {
   addNotes,
   currentRisk,
@@ -17,6 +18,7 @@ import {
   type Note,
 } from "@/lib/notifications";
 import { useWallet } from "@/lib/wallet";
+import { CloseIcon } from "./icons";
 import { borrowerStatus } from "./MarketColumns";
 import { TxLink, type Tone } from "./ui";
 
@@ -30,14 +32,15 @@ const DOT: Record<Tone, string> = {
   muted: "bg-muted",
 };
 
+/** A toast's border, tinted all the way round by its tone (no coloured bar down one side). */
 const EDGE: Record<Tone, string> = {
-  up: "border-l-up",
-  down: "border-l-down",
-  warn: "border-l-warn",
-  brand: "border-l-brand",
-  evm: "border-l-evm",
-  core: "border-l-core",
-  muted: "border-l-muted",
+  up: "border-up/40",
+  down: "border-down/40",
+  warn: "border-warn/40",
+  brand: "border-brand/40",
+  evm: "border-evm/40",
+  core: "border-core/40",
+  muted: "border-line-strong",
 };
 
 /** Watches the snapshot and this page's transactions for anything that touches the connected wallet. */
@@ -52,7 +55,7 @@ export function NotificationSync() {
     addNotes(loanNotes(snapshot, address));
     const market = snapshot.markets.find((m) => m.name === "C_seiz3");
     const row = market?.borrowers?.find((b) => b.address.toLowerCase() === address.toLowerCase());
-    const status = market && row ? borrowerStatus(row, market.lltv).label : null;
+    const status = market && row ? borrowerStatus(row, market.lltv).key : null;
     if (status === currentRisk()) return;
     setRisk(status);
     const note = market && row && status ? riskNote(status, row.ltv, market.lltv, Date.now()) : null;
@@ -90,19 +93,17 @@ function BellIcon() {
   );
 }
 
-const when = (t: number) =>
-  new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
-
 function Item({ n, fresh }: { n: Note; fresh: boolean }) {
+  const now = useNow();
   return (
     <li className={`grid grid-cols-[auto_1fr] gap-2.5 px-3 py-2.5 ${fresh ? "bg-raised" : ""}`}>
       <span className={`mt-1.5 size-1.5 rounded-full ${DOT[n.tone]}`} />
       <div className="flex min-w-0 flex-col gap-0.5">
-        <p className="text-[12px] font-medium">{n.title}</p>
-        <p className="text-[11.5px] leading-snug text-muted">{n.body}</p>
+        <p className="text-ui font-medium">{n.title}</p>
+        <p className="text-ui leading-snug text-muted">{n.body}</p>
         <div className="mt-0.5 flex items-center justify-between">
-          <span className="font-mono text-[10px] text-faint" suppressHydrationWarning>
-            {when(n.time)}
+          <span className="font-mono text-meta text-faint" suppressHydrationWarning>
+            {when(n.time, now)}
           </span>
           {n.tx && <TxLink hash={n.tx} />}
         </div>
@@ -151,13 +152,13 @@ export function NotificationBell() {
         onClick={toggle}
         aria-label={unread > 0 ? `Notifications, ${unread} unread` : "Notifications"}
         aria-expanded={open}
-        className={`relative grid size-8 place-items-center rounded-[3px] border ${
+        className={`relative grid size-9 place-items-center rounded-[3px] border ${
           open ? "border-line-strong bg-raised text-foreground" : "border-line-strong text-muted hover:text-foreground"
         }`}
       >
         <BellIcon />
         {unread > 0 && (
-          <span className="absolute -top-1.5 -right-1.5 grid h-4 min-w-4 place-items-center rounded-full bg-brand px-1 font-mono text-[9px] font-bold text-black">
+          <span className="absolute -top-1.5 -right-1.5 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-brand px-1 font-mono text-micro leading-none font-bold text-black">
             {unread > 9 ? "9+" : unread}
           </span>
         )}
@@ -165,12 +166,12 @@ export function NotificationBell() {
       {open && (
         <div className="absolute top-full right-0 z-40 mt-2 w-[min(380px,calc(100vw-1.5rem))] rounded-[3px] border border-line-strong bg-panel font-sans normal-case shadow-2xl shadow-black/60">
           <header className="flex h-9 items-center border-b border-line px-3">
-            <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-muted">Notifications</span>
-            {address && <span className="ml-auto font-mono text-[11px] text-faint">{shortHash(address)}</span>}
+            <span className="font-mono text-meta uppercase tracking-[0.08em] text-muted">Notifications</span>
+            {address && <span className="ml-auto font-mono text-meta text-faint">{shortHash(address)}</span>}
           </header>
           {address === null ? (
             <div className="flex flex-col gap-3 p-3">
-              <p className="text-[12px] text-muted">
+              <p className="text-ui text-muted">
                 {hasWallet
                   ? "Connect a wallet to get alerts for your loan: near the limit, liquidated, hedged and sold."
                   : `Install MetaMask or Rabby to get alerts for your loan on ${CHAIN_LABEL}.`}
@@ -179,14 +180,14 @@ export function NotificationBell() {
                 <button
                   type="button"
                   onClick={() => void connect()}
-                  className="h-8 rounded-[3px] bg-brand text-[12px] font-semibold text-black hover:bg-brand/90"
+                  className="h-9 rounded-[3px] bg-brand text-body font-semibold text-black hover:bg-brand/90"
                 >
                   Connect wallet
                 </button>
               )}
             </div>
           ) : notes.length === 0 ? (
-            <p className="px-3 py-6 text-center text-[12px] text-faint">
+            <p className="px-3 py-6 text-center text-ui text-faint">
               Nothing yet. Your loan&apos;s alerts show up here: near the limit, liquidated, hedged, sold.
             </p>
           ) : (
@@ -212,20 +213,21 @@ export function NotificationToasts() {
         <div
           key={n.id}
           role="status"
-          className={`flex items-start gap-2 rounded-[3px] border border-l-2 border-line-strong bg-raised px-3 py-2.5 shadow-2xl shadow-black/60 ${EDGE[n.tone]}`}
+          className={`flex items-start gap-2.5 rounded-[3px] border bg-raised py-2.5 pr-1.5 pl-3 shadow-2xl shadow-black/60 ${EDGE[n.tone]}`}
         >
+          <span className={`mt-[7px] size-1.5 shrink-0 rounded-full ${DOT[n.tone]}`} aria-hidden />
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <p className="text-[12px] font-medium">{n.title}</p>
-            <p className="text-[11.5px] leading-snug text-muted">{n.body}</p>
+            <p className="text-ui font-medium">{n.title}</p>
+            <p className="text-ui leading-snug text-muted">{n.body}</p>
             {n.tx && <TxLink hash={n.tx} className="mt-0.5" />}
           </div>
           <button
             type="button"
             onClick={() => dismissToast(n.id)}
             aria-label="Dismiss"
-            className="font-mono text-[14px] leading-none text-faint hover:text-foreground"
+            className="-my-1 grid size-8 shrink-0 place-items-center rounded-[3px] text-faint hover:bg-panel hover:text-foreground"
           >
-            ×
+            <CloseIcon className="size-3.5" />
           </button>
         </div>
       ))}

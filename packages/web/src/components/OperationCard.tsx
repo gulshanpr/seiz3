@@ -1,14 +1,18 @@
 import type { ReactNode } from "react";
 import type { HedgeOrder, Operation } from "@seiz3/shared";
 import { EVM_NAME, HL_ACCOUNT_URL, HL_EXPLORER_TX } from "@/lib/chain";
-import { shortHash, usd } from "@/lib/format";
+import { shortHash, usd, when } from "@/lib/format";
+import { useNow } from "@/lib/now";
+import { ArrowRightIcon, ExternalIcon } from "./icons";
+import { Hint } from "./interactive";
 import { CoreLink, Tag, TxLink } from "./ui";
 
 const nvda = (wei: string) => (Number(wei) / 1e18).toFixed(4);
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 
+/** An operation's id. Liquidations and unwinds both happen on Base, so both wear its colour; the prefix tells them apart. */
 export function OpBadge({ id }: { id: string }) {
-  return <Tag tone={id.startsWith("LIQ") ? "evm" : "core"}>{id}</Tag>;
+  return <Tag tone="evm">{id}</Tag>;
 }
 
 export type SoldTo = "buyer" | "pool";
@@ -16,22 +20,22 @@ export type SoldTo = "buyer" | "pool";
 /** Where an unwind's stock went: into the Uniswap v4 curve (the keeper's push), or straight to a buyer (the hook). */
 export function SoldToTag({ to }: { to: SoldTo }) {
   return to === "buyer" ? (
-    <Tag tone="up" title="Seiz3Hook sold the vault's stock to a buyer at HyperCore's oracle + spread, off the curve">
-      → user · hook
+    <Tag tone="up">
+      <ArrowRightIcon className="size-2.5" /> buyer · hook
     </Tag>
   ) : (
-    <Tag tone="evm" title="The keeper's unwindStep sold the vault's stock into the Uniswap v4 pool's curve">
-      → AMM
+    <Tag tone="muted">
+      <ArrowRightIcon className="size-2.5" /> AMM curve
     </Tag>
   );
 }
 
 /** The lanes an operation runs through, for the legend above the list. */
 export const LANES = [
-  { lane: "EVM", tone: "text-evm", text: `${EVM_NAME} tx` },
+  { lane: "EVM", tone: "text-evm", text: `${EVM_NAME} transaction` },
   { lane: "CORE", tone: "text-core", text: "HyperCore order" },
   { lane: "SYNC", tone: "text-up", text: "hedge confirmed" },
-  { lane: "FIFO", tone: "text-muted", text: "whose stock" },
+  { lane: "FIFO", tone: "text-muted", text: "whose stock was sold, oldest first" },
 ] as const;
 
 /** One line of an operation's trace: which side it happened on, what, and where it opens (`link` overrides `tx`). */
@@ -50,7 +54,7 @@ function Step({
 }) {
   return (
     <li className="grid grid-cols-[2.75rem_1fr_auto] items-baseline gap-2">
-      <span className={`font-mono text-[10px] font-semibold ${tone}`}>{lane}</span>
+      <span className={`font-mono text-micro font-semibold ${tone}`}>{lane}</span>
       <span className="min-w-0">{children}</span>
       {link ?? (tx ? <TxLink hash={tx} /> : <span />)}
     </li>
@@ -66,10 +70,6 @@ function coreLink(o: HedgeOrder): ReactNode {
   if (fill) return <CoreLink href={`${HL_EXPLORER_TX}${fill.hash}`} label={shortHash(fill.hash)} />;
   return <CoreLink href={HL_ACCOUNT_URL} label="HyperCore" />;
 }
-
-const LIMIT_HINT =
-  "IOC limit: the worst price this order accepts, and the price Hyperliquid's explorer shows for it. It fills at the " +
-  "book's price, which can only be better: higher for a short, lower for a buy-back.";
 
 /**
  * One HyperCore order of the vault, and what Hyperliquid filled. Its limit and its average fill price both show:
@@ -87,18 +87,24 @@ function OrderLine({ o, szDecimals }: { o: HedgeOrder; szDecimals: number }) {
   return (
     <Step lane="CORE" tone="text-core" link={coreLink(o)}>
       {what}
-      {o.tries > 1 ? ` (retry ${o.tries})` : ""}
+      {o.tries > 1 ? ` (attempt ${o.tries})` : ""}
       {" · "}
-      <span className="cursor-help text-muted underline decoration-dotted underline-offset-2" title={LIMIT_HINT}>
+      <span className="inline-flex items-center gap-1 align-baseline text-muted">
         limit ${o.limitPx.toFixed(2)}
+        <Hint label="What is the limit price?">
+          The worst price this order accepts, and the price Hyperliquid&apos;s explorer shows for it. The order fills
+          immediately at the book&apos;s price, which can only be better (higher for a short, lower for a buy-back), or
+          not at all.
+        </Hint>
       </span>
       {" · "}
       {filled === 0 ? (
         <span className="text-warn">not filled: no order on the book within 1% of the oracle</span>
       ) : filled > size ? (
         // the same cloid placed twice (two relayers at once): the hedge account holds more than the vault asked for
-        <span className="text-down" title="HyperCore filled more than the vault asked for: the order was placed twice">
-          filled {filled.toFixed(szDecimals)} of {size.toFixed(szDecimals)}{avg} (placed twice)
+        <span className="text-down">
+          filled {filled.toFixed(szDecimals)} of {size.toFixed(szDecimals)}
+          {avg}: HyperCore filled more than the vault asked for, because the order was placed twice
         </span>
       ) : filled < size ? (
         <span className="text-warn">
@@ -116,9 +122,9 @@ function OrderLine({ o, szDecimals }: { o: HedgeOrder; szDecimals: number }) {
             href={`${HL_EXPLORER_TX}${hash}`}
             target="_blank"
             rel="noreferrer"
-            className="ml-2 font-mono text-[10px] text-faint hover:text-foreground"
+            className="ml-2 inline-flex items-center gap-1 font-mono text-meta text-faint hover:text-foreground"
           >
-            {n > 1 ? `${n} fills` : "fill"} {shortHash(hash)} ↗
+            {n > 1 ? `${n} fills` : "fill"} {shortHash(hash)} <ExternalIcon />
           </a>
         );
       })}
@@ -144,24 +150,26 @@ export function OperationCard({ op, szDecimals, me }: { op: Operation; szDecimal
   const liq = op.kind === "liquidation";
   const mine = me && op.borrower?.toLowerCase() === me.toLowerCase();
   const held = BigInt(op.held);
+  const now = useNow();
   return (
-    <article className={`px-3 py-2.5 ${mine ? "bg-brand/[0.03] shadow-[inset_2px_0_0_var(--color-brand)]" : ""}`}>
-      <header className="mb-1.5 flex flex-wrap items-center gap-2">
+    <article className={`px-3 py-3 ${mine ? "bg-brand/[0.05]" : ""}`}>
+      <header className="mb-2 flex flex-wrap items-center gap-2">
         <OpBadge id={op.id} />
-        <span className="text-[12px] font-medium">{liq ? "Liquidation" : "Unwind"}</span>
+        <span className="text-ui font-medium">{liq ? "Liquidation" : "Unwind"}</span>
         {!liq && op.soldTo && <SoldToTag to={op.soldTo} />}
         {liq && op.borrower && (
-          <span className="font-mono text-[11px] text-muted">
-            {mine ? "your loan" : short(op.borrower)} · Market C
+          <span className="text-meta text-muted">
+            {mine ? <Tag tone="brand">your loan</Tag> : <span className="font-mono">{short(op.borrower)}</span>} · Market
+            C
           </span>
         )}
         {op.timestamp > 0 && (
-          <span className="ml-auto font-mono text-[11px] text-faint" suppressHydrationWarning>
-            {new Date(op.timestamp).toLocaleString([], { hour12: false })}
+          <span className="ml-auto font-mono text-meta text-faint" suppressHydrationWarning>
+            {when(op.timestamp, now)}
           </span>
         )}
       </header>
-      <ol className="flex flex-col gap-1 text-[12px]">
+      <ol className="flex flex-col gap-1.5 text-ui">
         {op.id === "LIQ-0" ? (
           <Step lane="HELD" tone="text-muted">
             <span className="text-muted">
@@ -183,18 +191,19 @@ export function OperationCard({ op, szDecimals, me }: { op: Operation; szDecimal
         {op.id !== "LIQ-0" &&
           (op.confirmed ? (
             <Step lane="SYNC" tone="text-up" tx={op.confirmed.txHash}>
-              syncHedge read the short back: {(Math.abs(Number(op.confirmed.actual)) / 10 ** szDecimals).toFixed(3)} NVDA
+              Confirmed on HyperCore: the short is now{" "}
+              {(Math.abs(Number(op.confirmed.actual)) / 10 ** szDecimals).toFixed(3)} NVDA
             </Step>
           ) : (
             <Step lane="SYNC" tone="text-warn">
-              <span className="text-warn">Waiting for syncHedge to confirm on HyperCore…</span>
+              <span className="text-warn">Waiting for HyperCore to confirm the order…</span>
             </Step>
           ))}
         <Step lane="FIFO" tone="text-muted">
           <span className="text-muted">
             {liq ? (
               <>
-                {op.lots.length === 0 ? "Not unwound yet. " : "Unwound by "}
+                {op.lots.length === 0 ? "Not sold yet. " : "Sold by "}
                 <Lots lots={op.lots} />
                 {op.lots.length > 0 ? ". " : ""}
                 {held > 0n ? (
@@ -202,7 +211,7 @@ export function OperationCard({ op, szDecimals, me }: { op: Operation; szDecimal
                     Still held, hedged: <span className="font-mono text-foreground">{nvda(op.held)}</span> NVDAx.
                   </>
                 ) : (
-                  "Fully unwound."
+                  "All of it sold."
                 )}
               </>
             ) : (

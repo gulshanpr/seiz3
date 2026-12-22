@@ -69,6 +69,16 @@ export const env = z
     ALERT_CORE_USDC: z.coerce.number().default(60),
     ALERT_MM_USDC: z.coerce.number().default(15), // free margin: ~1.5 NVDA of quotes at 20x
     ALERT_DEPLOYER_ETH: z.coerce.number().default(0.01),
+    // the gateway's relayer burns gas around the clock (a snapshot every HEARTBEAT_MS); it ran dry on 2026-11-15 and
+    // the vault read stale for a month with nothing saying so
+    ALERT_GAS_ETH: z.coerce.number().default(0.002),
+
+    // market (BOTS=…,market): RiskParams' market flag and liquidation cap from the NYSE calendar and HyperCore's book,
+    // set as the owner, in place of the Chainlink CRE feed (only while RiskParams' feed is off: maxReportAge 0)
+    MARKET_FEED_INTERVAL_MS: z.coerce.number().int().min(10_000).default(60_000),
+    MARKET_MAX_LIQUIDATION_USD: z.coerce.number().positive().default(50_000), // the cap when the book is deeper
+    MARKET_BOOK_SHARE_BPS: z.coerce.number().int().min(1).max(10_000).default(10_000), // share of the bids to count
+    MARKET_CAP_RAISE_BPS: z.coerce.number().int().min(0).default(1_000), // raise the cap once the book is 10% deeper
   })
   // compose passes unset optional keys as "": treat them as unset
   .parse(Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== "")));

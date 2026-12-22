@@ -5,8 +5,10 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { API_URL, useSnapshot } from "@/lib/api";
 import { CHAIN_LABEL, dep } from "@/lib/chain";
+import { when } from "@/lib/format";
 import { useMe } from "@/lib/me";
 import { useWallet } from "@/lib/wallet";
+import { ArrowRightIcon } from "../icons";
 import { useJourney, type Role, type StepKey } from "./journey";
 import { LoanTimeline } from "./LoanTimeline";
 import { NextStep, Progress } from "./NextStep";
@@ -18,7 +20,9 @@ export function TryPage() {
   const { address, hasWallet, onChain } = useWallet();
   const { data: me, isRefetchError, dataUpdatedAt } = useMe(address);
   const qc = useQueryClient();
-  const { data: snapshot } = useSnapshot();
+  const { data, isPlaceholderData } = useSnapshot();
+  // the recorded example the query shows until the live snapshot lands is someone else's history: not this wallet's
+  const snapshot = isPlaceholderData ? undefined : data;
   const operations = snapshot?.operations ?? [];
   // the API's snapshot arrives every second over SSE; when something that touches this wallet changed (a vault event,
   // the vault's stock, this address's collateral or health), re-read the wallet's balances and position right away.
@@ -63,22 +67,22 @@ export function TryPage() {
     <div className="flex flex-col gap-3 pb-24">
       <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-1 pt-1">
         <div className="flex max-w-[78ch] flex-col gap-1">
-          <h1 className="text-[20px] font-semibold tracking-tight">Try Seiz3 as a borrower</h1>
-          <p className="text-[13px] leading-relaxed text-muted">
+          <h1 className="text-display font-semibold tracking-tight">Try Seiz3 as a borrower</h1>
+          <p className="text-body leading-relaxed text-muted">
             Borrow USDC against tokenized NVIDIA stock, get liquidated, then watch Seiz3&apos;s vault take the stock, hedge it
             on HyperCore and sell it back through a Uniswap v4 hook. Test tokens on {CHAIN_LABEL}; follow the steps.
           </p>
         </div>
-        <Link href="/" className="font-mono text-[11px] text-faint hover:text-foreground">
-          The whole system: Dashboard →
+        <Link href="/" className="inline-flex min-h-8 items-center gap-1.5 text-ui text-muted hover:text-foreground">
+          The whole system: Dashboard <ArrowRightIcon />
         </Link>
       </div>
       <Progress current={journey.step} selected={shown} onSelect={go} />
       {/* react-query keeps the last good read when a refetch fails: say so, or a stale loan looks live */}
       {me && isRefetchError && (
-        <p className="rounded-[3px] border border-warn/40 bg-warn/5 px-3 py-2 font-mono text-[11px] text-warn">
+        <p role="status" className="rounded-[3px] border border-warn/30 bg-warn/5 px-3 py-2 text-ui text-warn">
           {CHAIN_LABEL} RPC isn&apos;t answering (rate limit?): your balances and loan are from{" "}
-          {new Date(dataUpdatedAt).toLocaleTimeString()}. Retrying every 5 s.
+          {when(dataUpdatedAt)}. Retrying every 5 s.
         </p>
       )}
       <div className="grid items-start gap-3 lg:grid-cols-12">

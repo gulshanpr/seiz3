@@ -10,7 +10,7 @@ export default function Tx() {
     <>
       <TopBar />
       <main className="mx-auto w-full max-w-5xl px-3 py-3 sm:px-4">
-        <Suspense fallback={<p className="font-mono text-[12px] text-muted">Loading transaction…</p>}>
+        <Suspense fallback={<p className="text-ui text-muted">Loading transaction…</p>}>
           <TxView />
         </Suspense>
       </main>

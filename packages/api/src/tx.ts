@@ -105,18 +105,41 @@ interface HlOrderStatus {
   order?: { status: string; order: { oid: number } };
 }
 
+/** The transaction and its receipt from the first RPC that has both: some RPCs prune old transactions. */
+async function findTx(clients: readonly PublicClient[], hash: Hex) {
+  for (const client of clients) {
+    const [tx, receipt] = await Promise.all([
+      client.getTransaction({ hash }).catch(() => null),
+      client.getTransactionReceipt({ hash }).catch(() => null),
+    ]);
+    if (tx !== null && receipt !== null) return { client, tx, receipt };
+  }
+  return null;
+}
+
+/**
+ * A block's unix time, from the first RPC that still has the block: some keep old transactions but not old blocks
+ * (sepolia.base.org: "pruned history unavailable" before block 60M). Not computable from the head: Base Sepolia's
+ * block time changed over its history (0.2 s since at least block 55M).
+ */
+async function blockTime(clients: readonly PublicClient[], blockNumber: bigint): Promise<number> {
+  for (const client of clients) {
+    const block = await client.getBlock({ blockNumber }).catch(() => null);
+    if (block !== null) return Number(block.timestamp);
+  }
+  throw new Error(`block ${blockNumber} pruned on every RPC (set TX_RPC_URL to one with full history)`);
+}
+
 export async function readTx(
-  client: PublicClient,
+  clients: readonly PublicClient[],
   dep: DeploymentFile,
   hash: Hex,
   hl: { infoUrl: string | null; explorer: string | null; txExplorer: string | null },
 ): Promise<TxView | null> {
-  const [tx, receipt] = await Promise.all([
-    client.getTransaction({ hash }).catch(() => null),
-    client.getTransactionReceipt({ hash }).catch(() => null),
-  ]);
-  if (tx === null || receipt === null) return null;
-  const block = await client.getBlock({ blockNumber: receipt.blockNumber });
+  const found = await findTx(clients, hash);
+  if (found === null) return null;
+  const { client, tx, receipt } = found;
+  const timestamp = await blockTime([client, ...clients.filter((c) => c !== client)], receipt.blockNumber);
   const known = names(dep);
   const target = tx.to ? known.get(tx.to.toLowerCase()) : undefined;
 
@@ -184,7 +207,7 @@ export async function readTx(
     hash,
     status: receipt.status,
     blockNumber: receipt.blockNumber.toString(),
-    timestamp: Number(block.timestamp) * 1000,
+    timestamp: timestamp * 1000,
     from: tx.from,
     to: tx.to ?? null,
     toName: target?.name ?? null,

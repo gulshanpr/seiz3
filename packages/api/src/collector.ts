@@ -231,6 +231,7 @@ export class Collector {
       }),
       operations: [...zero, ...kept],
       feed: this.logs.status(),
+      freshness: freshnessOf(chain),
     };
   }
 
@@ -273,4 +274,19 @@ export class Collector {
         .map((l) => ({ ...l, opId: opByTx.get(l.txHash.toLowerCase()) ?? null })),
     };
   }
+}
+
+/** The snapshot's freshness block: CRE age against the block clock, the same clock RiskParams judges it by. */
+function freshnessOf(chain: ChainRead): Snapshot["freshness"] {
+  const { gatewayFresh, creObservedAt, creMaxAgeSec } = chain.freshness;
+  const ageSec = creObservedAt ? Math.max(0, Number(chain.timestamp) - creObservedAt) : null;
+  const cre =
+    creMaxAgeSec === null || creObservedAt === null
+      ? null
+      : creMaxAgeSec === 0 || creObservedAt === 0
+        ? "off" // no report has ever landed counts as off too: RiskParams then uses the owner's values
+        : ageSec !== null && ageSec <= creMaxAgeSec
+          ? "fresh"
+          : "stale";
+  return { hypercore: gatewayFresh, cre, creReportAgeSec: ageSec };
 }
