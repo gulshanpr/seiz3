@@ -28,6 +28,8 @@ ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL \
     NEXT_TELEMETRY_DISABLED=1
 
 RUN pnpm --filter @seiz3/web build
+# next start writes its image-optimizer cache here at runtime: built as root, it was EACCES for the node user
+RUN mkdir -p packages/web/.next/cache && chown -R node:node packages/web/.next/cache
 
 USER node
 EXPOSE 3000

@@ -2,7 +2,7 @@
 
 # Seiz3
 
-A vault that buys seized stock collateral from Morpho, shorts the same stock on HyperCore, then sells the stock through Uniswap v4 while closing the short: buyers on the vault's pool are filled from its hedged stock by a v4 hook, and the keeper pushes whatever nobody buys. A Chainlink CRE workflow tells the contracts whether the stock market is open, how much HyperCore's book can hedge, and what the hedge account on HyperCore holds.
+A vault that buys seized stock collateral from Morpho, shorts the same stock on HyperCore, then sells the stock through Uniswap v4 while closing the short: buyers on the vault's pool are filled from its hedged stock by a v4 hook, and the keeper pushes whatever nobody buys. A market feed tells the contracts whether the stock market is open and how much HyperCore's book can hedge: on the live stack the bots set it as RiskParams' owner (`market` bot); a Chainlink CRE workflow that does the same, plus a DON-signed snapshot of the hedge account, is in [`packages/cre`](packages/cre) but no longer runs.
 
 Live on Base Sepolia at [seiz3.xyz](https://seiz3.xyz) (API: [api.seiz3.xyz](https://api.seiz3.xyz)).
 
@@ -23,11 +23,11 @@ Uniswap v4 (theirs) ◄─ Seiz3HookRemote ─┘   ▲                     ▲ 
 | [`Seiz3VaultRemote`](contracts/src/remote/Seiz3VaultRemote.sol) | ERC-4626 USDC vault: liquidates on Morpho, queues the matching short on the gateway, unwinds into Uniswap v4. `syncHedge` waits for the gateway's `settled()`; margin moves revert `NoBridge` (the hedge account is funded on HyperCore) |
 | [`Seiz3HookRemote`](contracts/src/remote/Seiz3HookRemote.sol) | The v4 hook on the vault's pool: fills buyers from the vault's stock and sets the fee by market hours; its HyperCore reads go through the gateway |
 | [`HyperCoreGateway`](contracts/src/remote/HyperCoreGateway.sol) | HyperCore's precompiles + CoreWriter for a chain without them: stores the vault's orders for the relayer, serves the precompile-shaped reads from the last snapshot (newer of relayer / CRE wins; older than `maxStateAge` → reads revert, the vault fails closed), and `settled()` once every order is acknowledged |
-| [`RiskParams`](contracts/src/RiskParams.sol) | Owner-set caps, overridden by the CRE report (market status, hedge capacity) |
+| [`RiskParams`](contracts/src/RiskParams.sol) | Owner-set caps and market flag (the `market` bot keeps them current), overridden by a CRE report while its feed is on (`maxReportAge` > 0) |
 | [`packages/relayer`](packages/relayer) | Places each gateway order on HyperCore from the hedge account (vault's cloid; never twice), posts the account back with the acknowledgement, heartbeats in between. `BACKEND=hyperliquid`, or `mock` (MockHyperCore on anvil) |
 | [`packages/keeper`](packages/keeper) | Liquidates under-water market C borrowers, syncs the hedge, unwinds in chunks |
 | [`packages/cre`](packages/cre) | The CRE workflow (`base-feed/`): market feed → RiskParams, plus every node's own read of the hedge account → one DON-signed snapshot to the gateway |
-| [`packages/bots`](packages/bots) | Demo counterparties: oracle follower, pool rebalancer, HyperCore market maker, a buyer through the hook, utilization holder, alerts |
+| [`packages/bots`](packages/bots) | Demo counterparties: oracle follower, pool rebalancer, HyperCore market maker, a buyer through the hook, utilization holder, alerts; and the `market` feed ([`marketFeed.ts`](packages/bots/src/marketFeed.ts)): RiskParams' market flag from the NYSE calendar and its liquidation cap from HyperCore's book |
 | [`packages/api`](packages/api), [`packages/web`](packages/web) | Dashboard data (`/snapshot`, `/stream`, faucet relay) and the Next.js dashboard + `/try` tester page |
 
 ## Layout
@@ -85,6 +85,8 @@ Deploying needs the CREATE2 deployer `0x4e59b44847b379578588920cA78FbF26c0B4956C
 
 ## Chainlink CRE workflow
 
+> **Not running on the live stack (since 2026-12-18).** CRE needs a paid plan to keep running, so RiskParams' CRE feed is off (`maxReportAge` 0) and the bots' `market` feed sets the same two facts as the owner: the market flag from the NYSE calendar, the liquidation cap from HyperCore's book ([`marketFeed.ts`](packages/bots/src/marketFeed.ts), rules in [`shared/src/market.ts`](packages/shared/src/market.ts)). Unlike a CRE report, the owner's values don't expire if the bot stops. The workflow below still simulates by hand (`scripts/base-stack.sh sepolia cre`, then `cre-on`), and the bot stands by while the feed is on.
+
 Three facts the contracts need but can't read on-chain come from a CRE workflow ([`packages/cre`](packages/cre), target `base-feed`):
 
 1. **Is the US stock market open.** Chainlink Data Streams' `marketStatus` for NVDA (the regular-hours v11 stream on the testnet Data Engine; every node must agree). `marketStatus: "marketHours"` computes the exchange's regular session from the DON's clock instead, with session times and the holiday calendar in the config.
@@ -107,6 +109,20 @@ The workflow also reads Chainlink's free **NVDA/USD Data Feed** on Ethereum and 
 | Tests | [`workflow.test.ts`](packages/cre/test/workflow.test.ts), [`gateway.test.ts`](packages/cre/test/gateway.test.ts) (SDK test runtime), [`RiskParams.t.sol`](contracts/test/unit/RiskParams.t.sol), [`HyperCoreGateway.t.sol`](contracts/test/remote/HyperCoreGateway.t.sol) |
 
 A report older than `maxReportAge` (300 s) fails closed: no liquidations, and after-hours pricing. `setMaxReportAge(0)` hands control back to the owner's values. `scripts/base-stack.sh sepolia cre-loop` reports every minute, as a DON would; CRE reads RiskParams at the latest block, since Base Sepolia's finalized head trails by hours. How to run the CLI by hand is in [packages/cre/README.md](packages/cre/README.md).
+
+**Simulated with the CRE CLI, not deployed to the DON.** The `cre` service runs `cre workflow simulate base-feed --target base-sepolia-settings --broadcast` every minute, and both reports land on Base Sepolia through the simulation forwarder [`0x8230…f3e5`](https://sepolia.basescan.org/address/0x82300bd7c3958625581cc2F77bC6464dcEcDF3e5). One run on 2026-11-07, as the CLI logs it:
+
+```
+Seiz3 market feed: market closed (status 5), hedge capacity $478.74 within 100 bps, observed 1794020128,
+equity book $188.62 × 400 / $188.75 × 380, Chainlink gap 1331 bps, tx 0x7596afaf…c428;
+hedge account szi 0 attested to the gateway (tx 0x6bd09bb4…c0b9)
+```
+
+| Report | Receiver | Transaction |
+| --- | --- | --- |
+| Market status + hedge capacity | RiskParams | [`0x7596afaf…c428`](https://sepolia.basescan.org/tx/0x7596afafe21017ae4fc49634f5628d036d440773a4394d0169ee9674a861c428) |
+| Hedge account snapshot | HyperCoreGateway | [`0x6bd09bb4…c0b9`](https://sepolia.basescan.org/tx/0x6bd09bb4386dcf3fbbd87ad5850a25e91785789d47ba047dfd691e7a34fbc0b9) |
+| Market open (status 2), on 2026-11-06 | RiskParams | [`0x69ae1b44…81ca`](https://sepolia.basescan.org/tx/0x69ae1b4405bba81d6e3cd019263712800edbe7d66e61be3a6b77049339eb81ca) |
 
 ## Setup
 
@@ -137,7 +153,7 @@ pnpm codegen                              # forge build + wagmi ABIs → package
 - **fork**: anvil forking Base Sepolia on :8547 (`anvil --fork-url https://sepolia.base.org --port 8547`): the same, against Morpho's and Uniswap's real deployments and Chainlink's real CRE forwarder (`cre --broadcast` lands both reports).
 - **sepolia**: `infra`, `deploy`, `markets`, `seed deep|thin`, `actors`, `extras`, fund the hedge account on HyperCore + `to-xyz`, `relayer`, `activate`, `keeper`, `bots`, `cre-loop`, then `crash` / `release` / `borrow` / `hook-fill` / `status`.
 
-`pnpm base:up` runs every service in docker (`docker-compose.base.yml`: risk engine, relayer, keeper, bots, the Chainlink CRE loop every minute, API on :8788, web on :3001; `pnpm base:down` also takes the market maker's quotes off HyperCore). Each container runs `scripts/base-stack.sh sepolia <service>` with keys from `.env.local`; the CRE container uses the host's `cre login` (`~/.cre`). Without docker, `scripts/base-stack.sh sepolia live` starts the same services in one terminal (logs in `deployments/base-logs/`). Run one or the other, never both: two relayers place every HyperCore order twice.
+`pnpm base:up` runs every service in docker (`docker-compose.base.yml`: risk engine, relayer, keeper, bots (with the market feed), API on :8788, web on :3001; `pnpm base:down` also takes the market maker's quotes off HyperCore). Each container runs `scripts/base-stack.sh sepolia <service>` with keys from `.env.local`. Without docker, `scripts/base-stack.sh sepolia live` starts the same services in one terminal (logs in `deployments/base-logs/`). Run one or the other, never both: two relayers place every HyperCore order twice.
 
 ### Try it yourself
 
@@ -196,7 +212,7 @@ What keeps a round clean (found by auditing the hedge account's HyperCore order 
 - **Only allow-listed markets.** Anyone can create a Morpho market with any oracle, so `liquidate` only accepts markets the owner allow-listed (the deploy flow lists market C).
 - **Unwind pricing.** Each chunk's swap stops at a `maxImpactBps` price limit, and `minOut` is checked against the Core oracle, the price the short is bought back at.
 - **The gateway decides freshness.** Every HyperCore read the vault or hook makes goes through the gateway's last snapshot; one older than `maxStateAge` reverts, so share maths, liquidations and hook fills fail closed.
-- **CRE report.** `RiskParams` is the CRE receiver (`ReceiverTemplate`, forwarder pinned). The vault reads its cap and market flag through `risk.get()` / `risk.marketOpen()`.
+- **CRE report.** `RiskParams` is the CRE receiver (`ReceiverTemplate`, forwarder pinned); with its feed off (`maxReportAge` 0) the owner's values apply, which the `market` bot sets. The vault reads its cap and market flag through `risk.get()` / `risk.marketOpen()`.
 - **Code size.** `UnwindLib` is a linked library to keep the vault under 24 KB; forge links it in scripts and tests. `Seiz3VaultRemote` is 21,935 bytes, 2,641 under the limit.
 - **Dust counts as flat.** Hook fills sell whole Core size units, so less than one unit of stock can be left behind. `syncHedge` treats that dust as no stock and closes the short fully, as the keeper already assumes.
 

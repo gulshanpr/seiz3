@@ -9,7 +9,7 @@
 #
 # Each service runs `scripts/base-stack.sh sepolia <service>`, so its env is the one `live` gives it. Keys come from
 # .env.local, as on the host: DEPLOYER_PRIVATE_KEY, KEEPER_PRIVATE_KEY, BASE_HEDGE_PRIVATE_KEY (+ BASE_RELAYER_PRIVATE_KEY),
-# BASE_MM_PRIVATE_KEY, FAUCET_OPERATOR_PRIVATE_KEY, CRE_PRIVATE_KEY, DATA_STREAMS_API_KEY + DATA_STREAMS_USER_SECRET,
+# BASE_MM_PRIVATE_KEY, FAUCET_OPERATOR_PRIVATE_KEY,
 # INFURA_API_KEY or BASE_SEPOLIA_RPC_URL. The script sets RPC_URL / HL_MM_* itself, whatever .env.local says.
 # Don't run this and `live` (or a host keeper / relayer / bots) at once: two relayers place every order twice. `live`
 # refuses while this stack holds :3001 / :8788.
@@ -74,20 +74,8 @@ services:
       timeout: 5s
       retries: 60
 
-  # Chainlink CRE every 60 s: RiskParams + the DON's snapshot of the hedge account to the gateway. Once a report has
-  # landed it must keep running: after RiskParams' maxReportAge (300 s) liquidations stop (fail closed).
-  cre:
-    <<: *service
-    build:
-      context: .
-      dockerfile: docker/base.Dockerfile
-      target: cre
-    image: seiz3-base-cre
-    command: ["scripts/base-stack.sh", "sepolia", "cre-loop"]
-    volumes:
-      - ./deployments:/app/deployments
-      # the CRE CLI's login (`cre login` on the host): shared, since it rotates its refresh token in place
-      - ${HOME}/.cre:/home/node/.cre
+  # No Chainlink CRE service: the bots' market feed sets RiskParams as its owner (maxReportAge 0). The CRE workflow
+  # (packages/cre) still simulates by hand: scripts/base-stack.sh sepolia cre | cre-loop, then cre-on.
 
   web:
     build:

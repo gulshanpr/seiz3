@@ -8,6 +8,8 @@
 services:
   api:
     ports: !reset []
+    environment:
+      TRUST_PROXY: "1" # the faucet's per-IP cooldown reads the client IP from Cloudflare's cf-connecting-ip
 
   web:
     ports: !reset []
@@ -18,7 +20,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:2026.10.7
     restart: unless-stopped
-    # rootless docker: container root is the host's unprivileged user, so it can read the 0600 credentials file
+    # the image's nonroot user can't read the 0600 credentials file owned by the host user
     user: root
     command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"]
     volumes:

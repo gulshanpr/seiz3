@@ -25,8 +25,8 @@
     "base:ps": "docker compose -f docker-compose.base.yml ps",
     "base:down": "docker compose -f docker-compose.base.yml stop bots && docker compose -f docker-compose.base.yml run --rm --no-deps relayer scripts/base-stack.sh sepolia mm-cancel; docker compose -f docker-compose.base.yml down",
     "vps:deploy": "scripts/vps-deploy.sh",
-    "vps:logs": "ssh -i guest_ed25519 guest@159.195.200.178 -t 'cd afterbell && docker compose -f docker-compose.base.yml -f docker-compose.vps.yml logs -f --tail 50'",
-    "vps:ps": "ssh -i guest_ed25519 guest@159.195.200.178 'cd afterbell && docker compose -f docker-compose.base.yml -f docker-compose.vps.yml ps'"
+    "vps:logs": "ssh seiz3-vps -t 'cd seiz3 && docker compose -f docker-compose.base.yml -f docker-compose.vps.yml logs -f --tail 50'",
+    "vps:ps": "ssh seiz3-vps 'cd seiz3 && docker compose -f docker-compose.base.yml -f docker-compose.vps.yml ps'"
   },
   "devDependencies": {
     "prettier": "^3.9.10"

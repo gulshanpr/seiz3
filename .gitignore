@@ -36,3 +36,8 @@ deployments/
 guest_ed25519
 FOR_GUEST.txt
 cloudflared/
+
+research/
+.agents/
+.claude/
+skills-lock.json

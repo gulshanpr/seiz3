@@ -334,8 +334,10 @@ keeper() {
 bots() {
   single bots
   cd "$ROOT"
-  local which=${BOTS:-oracle,pool,buyer,util,alerts}
-  [[ -n ${BASE_MM_PRIVATE_KEY:-} && -z ${BOTS:-} ]] && which=oracle,pool,mm,buyer,util,alerts
+  # market: RiskParams' market flag and liquidation cap from the NYSE calendar and HyperCore's book, set as the owner
+  # (the stack's market feed instead of Chainlink CRE; it stands by while RiskParams' CRE feed is on)
+  local which=${BOTS:-oracle,pool,buyer,util,alerts,market}
+  [[ -n ${BASE_MM_PRIVATE_KEY:-} && -z ${BOTS:-} ]] && which=oracle,pool,mm,buyer,util,alerts,market
   RPC_URL=$RPC NETWORK=$NETWORK DEPLOYMENTS_PATH=$DEP_JSON HOLD_FILE=$HOLD_FILE BOTS=$which \
     ASK_REQUEST_FILE=$ROOT/deployments/BASE_ASK_REQUEST.json \
     HL_MM_PRIVATE_KEY=${BASE_MM_PRIVATE_KEY:-} HL_MM_ACCOUNT= \
@@ -420,8 +422,7 @@ live() {
   until [[ $(call "$(json "$DEP_JSON" hyperCoreGateway)" "fresh()(bool)" 2>/dev/null) == true ]]; do sleep 2; done
   echo "  relayer is posting HyperCore state to the gateway"
   start keeper "$0" sepolia keeper
-  start bots "$0" sepolia bots
-  start cre "$0" sepolia cre-loop
+  start bots "$0" sepolia bots # its market bot is the market feed (cre-loop runs the Chainlink CRE one instead)
   echo
   echo "→ http://localhost:${WEB_PORT:-3001}/try   (your wallet: lend, borrow, watch the liquidation and the unwind)"
   echo "→ http://localhost:${WEB_PORT:-3001}       (dashboard: markets, vault, HyperCore short, operations)"
