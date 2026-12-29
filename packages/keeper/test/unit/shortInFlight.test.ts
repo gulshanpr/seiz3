@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  MIN_LIQUIDATION,
   PAUSE_HEDGE,
   PAUSE_MARGIN,
   PAUSE_OWNER,
@@ -17,6 +18,7 @@ import {
   NOW,
   NVDAX,
   USDC,
+  baseRisk,
   liquidatableBorrower,
   makeState,
   readyPending,
@@ -107,7 +109,10 @@ describe("a short in flight that the vault waits for", () => {
 });
 
 describe("the vault's minimum", () => {
-  // the vault values the stock at the Core oracle, which may sit up to oracleBandBps under Morpho's $100
+  // the vault values the stock at the Core oracle, which may sit up to oracleBandBps (and a rounded-off bp) under
+  // Morpho's $100: the fewest cents' worth that still make the minimum there
+  const shave = 10_000n - baseRisk.oracleBandBps - 1n;
+  const least = (MIN_LIQUIDATION + shave - 1n) / shave;
   const worth = (cents: bigint) => ({
     address: BORROWER_B,
     collateral: cents * 10n ** 14n,
@@ -115,13 +120,13 @@ describe("the vault's minimum", () => {
   });
 
   it("sends nothing the vault would refuse as too small, and moves on to the next borrower", () => {
-    const state = makeState({ borrowers: [worth(1218n), liquidatableBorrower(BORROWER_A)] });
+    const state = makeState({ borrowers: [worth(least - 1n), liquidatableBorrower(BORROWER_A)] });
 
     expect(evaluate(state, NOW).action).toMatchObject({ kind: "liquidate", borrower: BORROWER_A });
-    expect(evaluate(makeState({ borrowers: [worth(1218n)] }), NOW).action).toBeNull();
+    expect(evaluate(makeState({ borrowers: [worth(least - 1n)] }), NOW).action).toBeNull();
     expect(
       guards(
-        { ...liquidation(worth(1218n).collateral), borrower: BORROWER_B } as Action,
+        { ...liquidation(worth(least - 1n).collateral), borrower: BORROWER_B } as Action,
         state,
         NOW,
       ),
@@ -132,7 +137,7 @@ describe("the vault's minimum", () => {
   });
 
   it("still liquidates just over it", () => {
-    const state = makeState({ borrowers: [worth(1219n)] });
+    const state = makeState({ borrowers: [worth(least)] });
 
     expect(evaluate(state, NOW).action).toMatchObject({ kind: "liquidate", borrower: BORROWER_B });
   });
