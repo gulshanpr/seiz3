@@ -42,8 +42,11 @@ contract SeedPool is Script {
     }
 
     function run() external {
-        Config memory c = _config();
+        seed(_config());
+    }
 
+    /// @notice Everything `run` does once it has read the environment and the deployment file.
+    function seed(Config memory c) public {
         vm.startBroadcast();
         uint160 sqrtPriceX96 = _ensureInitialized(c);
         uint256 price = UnwindLib.usdcPerNvdaxAt(sqrtPriceX96, c.nvdax0);
