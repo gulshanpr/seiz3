@@ -190,11 +190,21 @@ contract Seiz3VaultRemote is
     }
 
     function maxDeposit(address receiver) public view override returns (uint256) {
-        return pauseFlags != 0 ? 0 : super.maxDeposit(receiver);
+        return _depositsClosed() ? 0 : super.maxDeposit(receiver);
     }
 
     function maxMint(address receiver) public view override returns (uint256) {
-        return pauseFlags != 0 ? 0 : super.maxMint(receiver);
+        return _depositsClosed() ? 0 : super.maxMint(receiver);
+    }
+
+    /// @dev Closed under a pause, and while more discount is locked than the share price counts: after a near-total
+    ///      loss a newcomer would get almost every share for next to nothing, and with them what is still vesting, which
+    ///      is then most of what the LPs have left. It opens again by itself as the discount vests, within a day.
+    ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert.
+    function _depositsClosed() internal view returns (bool) {
+        if (pauseFlags != 0) return true;
+        uint256 locked = lockedDiscount();
+        return locked != 0 && (!gateway.fresh() || locked > totalAssets());
     }
 
     /// @notice Instant withdrawals are capped at idle USDC minus the margin reserve and what queued LPs are owed.

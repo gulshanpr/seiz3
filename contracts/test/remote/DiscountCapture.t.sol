@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IMorpho, MarketParams} from "@morpho-blue/interfaces/IMorpho.sol";
 import {IMorphoFlashLoanCallback} from "@morpho-blue/interfaces/IMorphoCallbacks.sol";
@@ -193,19 +194,68 @@ contract DiscountCaptureTest is RemoteBase {
     /// A loss that leaves the vault with less than what is still vesting: the share price is 0, not a revert that would
     /// lock the LPs in.
     function test_totalAssets_isZeroWhenLessThanTheLockedDiscountIsLeft() public {
-        _liquidate(SEIZE);
-        _relay();
-        _sync();
-        uint256 shares = vault.maxRedeem(lp);
-        vm.prank(lp);
-        vault.redeem(shares, lp, lp); // leaves the 500 USDC reserve
-        core.forcePosition(hedge, 0, 0); // HyperCore closed the short and took the margin
-        core.forceDexBalance(hedge, 0);
-        _setPrice(0.5e6); // and the stock is worth 20 USDC
-
-        assertLt(usdc.balanceOf(address(vault)) + 20e6, vault.lockedDiscount());
+        uint256 left = _wreck(0.5e6);
+        assertLt(left, vault.lockedDiscount());
         assertEq(vault.totalAssets(), 0);
         assertEq(vault.maxWithdraw(lp), 0);
+    }
+
+    // ─── nobody buys it from LPs who lost the rest ────────────────────────
+
+    /// The share price is next to 0 while the LP still has 540 USDC, 539 of it locked. A 1,000 USDC deposit would get
+    /// 99.9% of the shares, and those 539 USDC a day later.
+    function test_deposit_isClosedWhileMostOfTheVaultIsLocked() public {
+        uint256 left = _wreck(1.01e6);
+        assertGt(vault.totalAssets(), 0, "not only at a share price of 0");
+        assertEq(vault.maxDeposit(whale), 0);
+        assertEq(vault.maxMint(whale), 0);
+
+        usdc.mint(whale, 1000e6);
+        vm.startPrank(whale);
+        usdc.approve(address(vault), 1000e6);
+        vm.expectRevert(abi.encodeWithSelector(ERC4626.ERC4626ExceededMaxDeposit.selector, whale, 1000e6, 0));
+        vault.deposit(1000e6, whale);
+        vm.expectRevert(abi.encodeWithSelector(ERC4626.ERC4626ExceededMaxMint.selector, whale, 1e6, 0));
+        vault.mint(1e6, whale);
+        vm.stopPrank();
+
+        _wait(vault.DISCOUNT_VESTING());
+        assertApproxEqAbs(_worth(lp), left, 1, "all that was left is the LP's");
+        assertEq(vault.maxDeposit(whale), type(uint256).max, "and deposits are open again");
+    }
+
+    /// Whatever the stock is worth after the loss (deposits close under about 14.50 USDC) and whatever a newcomer
+    /// brings, the LP keeps at least half of what was left.
+    function testFuzz_deposit_neverTakesMostOfWhatIsLeft(uint256 px, uint256 capital) public {
+        uint256 left = _wreck(bound(px, 10, 30_000) * 1e3); // 1 cent to 30 USDC
+        capital = bound(capital, 1e6, 100_000_000e6);
+        if (vault.maxDeposit(whale) >= capital) _deposit(whale, capital);
+
+        _wait(vault.DISCOUNT_VESTING());
+        assertGe(_worth(lp), left / 2 - 1);
+    }
+
+    /// A liquidation alone closes nothing. With a stale snapshot the vault can't compare the two, and says 0 instead of
+    /// reverting (ERC-4626: `maxDeposit` must not revert).
+    function test_deposit_staysOpenAfterALiquidationUntilTheSnapshotIsStale() public {
+        _liquidate(SEIZE);
+        assertEq(vault.maxDeposit(whale), type(uint256).max);
+        assertEq(vault.maxMint(whale), type(uint256).max);
+
+        vm.warp(vm.getBlockTimestamp() + gateway.maxStateAge() + 1);
+        assertEq(vault.maxDeposit(whale), 0);
+        assertEq(vault.maxMint(whale), 0);
+    }
+
+    function test_deposit_isClosedUnderAPause() public {
+        vm.prank(owner);
+        vault.pause();
+        assertEq(vault.maxDeposit(whale), 0);
+        assertEq(vault.maxMint(whale), 0);
+
+        vm.prank(owner);
+        vault.unpause();
+        assertEq(vault.maxDeposit(whale), type(uint256).max);
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
@@ -214,6 +264,21 @@ contract DiscountCaptureTest is RemoteBase {
     function _wait(uint256 secs) internal {
         _nextBlock(secs - 1);
         _post(gateway.executedNonce()); // one second on its own
+    }
+
+    /// @dev The worst case while a discount vests: the LP has withdrawn all it can, HyperCore closed the short and took
+    ///      the margin, and the stock fell to `px`. What is left is the 500 USDC reserve and 40 NVDAx.
+    function _wreck(uint256 px) internal returns (uint256 left) {
+        _liquidate(SEIZE);
+        _relay();
+        _sync();
+        uint256 shares = vault.maxRedeem(lp);
+        vm.prank(lp);
+        vault.redeem(shares, lp, lp);
+        core.forcePosition(hedge, 0, 0);
+        core.forceDexBalance(hedge, 0);
+        _setPrice(px);
+        left = usdc.balanceOf(address(vault)) + Units.value(SEIZE, px);
     }
 
     /// @dev What `who` would get for all its shares at the current share price.
