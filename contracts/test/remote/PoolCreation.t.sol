@@ -15,6 +15,8 @@ import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 import {PoolSeeder} from "../../src/mocks/PoolSeeder.sol";
 import {UnwindLib} from "../../src/libs/UnwindLib.sol";
 import {Units} from "../../src/libs/Units.sol";
+import {Seiz3HookRemote} from "../../src/remote/Seiz3HookRemote.sol";
+import {DeployHelpers} from "../../script/DeployHelpers.sol";
 import {SeedPool} from "../../script/SeedPool.s.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
@@ -29,6 +31,7 @@ abstract contract PoolCreationBase is RemoteBase {
 
     address internal attacker = makeAddr("attacker");
     SeedPool internal script;
+    uint256 internal oraclePx = START_PX; // HyperCore's price, which the pool is created at
 
     function setUp() public override {
         owner = DEFAULT_SENDER;
@@ -55,20 +58,106 @@ abstract contract PoolCreationBase is RemoteBase {
 
     /// @dev Before the fix the attacker's price stood, and they took the liquidity added there: 178,664 of 200,000 USDC
     ///      in a pool created at ten times HyperCore's price.
-    function testFuzz_seedIsSafeFromAStrangersPrice(uint160 sqrtPriceX96, uint256 seedUsdc) public {
+    function testFuzz_seedIsSafeFromAStrangersPrice(uint160 sqrtPriceX96, uint256 px, uint256 seedUsdc, uint256 bps)
+        public
+    {
+        oraclePx = bound(px, 1e6, 10_000e6);
         seedUsdc = bound(seedUsdc, 1000e6, 1_000_000e6);
+        bps = bound(bps, 1, 2000); // to twice the seed's range
         vm.prank(attacker);
         vm.expectRevert(_refused(attacker));
         pm.initialize(key, _anyPrice(sqrtPriceX96));
 
         _runSeedPool(key, seedUsdc, false);
-        assertEq(_sqrtPrice(key), UnwindLib.sqrtPriceAt(START_PX, nvdax0), "created at HyperCore's price");
+        assertEq(_sqrtPrice(key), UnwindLib.sqrtPriceAt(oraclePx, nvdax0), "created at HyperCore's price");
         assertGt(pm.getLiquidity(key.toId()), 0);
 
         uint256 snapshot = vm.snapshotState();
-        assertLe(_tradeTo(START_PX * 105 / 100), 1, "buying from it doesn't pay"); // 1: the value's rounding
+        assertLe(_tradeTo(oraclePx * (10_000 + bps) / 10_000), 1, "buying from it doesn't pay"); // 1: the value's rounding
         vm.revertToState(snapshot);
-        assertLe(_tradeTo(START_PX * 95 / 100), 1, "nor does selling to it");
+        assertLe(_tradeTo(oraclePx * (10_000 - bps) / 10_000), 1, "nor does selling to it");
+    }
+
+    /// @dev Market A's pool has no hook, and the script creates it the same way.
+    function test_seedPoolCreatesBothPools() public {
+        PoolKey memory thinPool = DeployHelpers.thinPoolKey(address(usdc), address(nvdax));
+        _runSeedPool(thinPool, 2000e6, true);
+        _runSeedPool(key, 200_000e6, false);
+
+        uint160 atOracle = UnwindLib.sqrtPriceAt(oraclePx, nvdax0);
+        assertEq(_sqrtPrice(thinPool), atOracle);
+        assertEq(_sqrtPrice(key), atOracle);
+        assertGt(pm.getLiquidity(thinPool.toId()), 0);
+        assertGt(pm.getLiquidity(key.toId()), 0);
+    }
+
+    // ─── who creates the pool ─────────────────────────────────────────────
+
+    /// @dev At any price: a stranger can't create the pool at the right one either.
+    function testFuzz_onlyTheOwnerCreatesThePool(address stranger, uint160 sqrtPriceX96) public {
+        // v4 doesn't ask a hook about its own calls; this one has no code that creates a pool
+        vm.assume(stranger != owner && stranger != address(hook));
+        sqrtPriceX96 = _anyPrice(sqrtPriceX96);
+
+        vm.prank(stranger);
+        vm.expectRevert(_refused(stranger));
+        pm.initialize(key, sqrtPriceX96);
+        assertEq(_sqrtPrice(key), 0, "not created");
+
+        vm.prank(owner);
+        pm.initialize(key, sqrtPriceX96);
+        assertEq(_sqrtPrice(key), sqrtPriceX96, "the owner's price");
+    }
+
+    /// @dev The hook sees the PoolManager's caller, so a contract the owner calls, or owns, doesn't count as the owner:
+    ///      nobody can have the owner create the pool by getting a transaction out of them.
+    function test_contractBetweenTheOwnerAndThePoolManagerIsRefused() public {
+        assertEq(seeder.owner(), owner);
+        uint160 sqrtPriceX96 = UnwindLib.sqrtPriceAt(oraclePx, nvdax0);
+        vm.prank(owner, owner);
+        vm.expectRevert(_refused(address(seeder)));
+        seeder.initialize(key, sqrtPriceX96);
+    }
+
+    /// @dev Naming the owner as `sender` takes the PoolManager.
+    function testFuzz_onlyThePoolManagerSaysWhoIsAsking(address caller) public {
+        vm.assume(caller != address(pm));
+        vm.prank(caller);
+        vm.expectRevert(Seiz3HookRemote.NotPoolManager.selector);
+        hook.beforeInitialize(owner, key, 0);
+    }
+
+    function test_rightToCreateThePoolMovesWithTheHook() public {
+        address successor = makeAddr("successor");
+        vm.prank(owner);
+        hook.transferOwnership(successor);
+
+        uint160 sqrtPriceX96 = UnwindLib.sqrtPriceAt(oraclePx, nvdax0);
+        vm.prank(owner);
+        vm.expectRevert(_refused(owner));
+        pm.initialize(key, sqrtPriceX96);
+
+        vm.prank(successor);
+        pm.initialize(key, sqrtPriceX96);
+        assertEq(_sqrtPrice(key), sqrtPriceX96);
+    }
+
+    /// @dev What the hook refused before, it refuses the owner too: a pool that isn't the vault's, and any pool while
+    ///      there is no vault.
+    function test_ownerCreatesOnlyTheVaultsPool() public {
+        uint160 sqrtPriceX96 = UnwindLib.sqrtPriceAt(oraclePx, nvdax0);
+        PoolKey memory other = key;
+        other.tickSpacing = key.tickSpacing + 1;
+        vm.prank(owner);
+        vm.expectRevert(_hookReverted(abi.encodeWithSelector(Seiz3HookRemote.WrongPool.selector)));
+        pm.initialize(other, sqrtPriceX96);
+
+        pm = _poolManager();
+        hook = _deployHook(pm, owner); // no vault yet
+        key.hooks = hook;
+        vm.prank(owner);
+        vm.expectRevert(_hookReverted(abi.encodeWithSelector(Seiz3HookRemote.VaultNotSet.selector)));
+        pm.initialize(key, sqrtPriceX96);
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
@@ -103,7 +192,7 @@ abstract contract PoolCreationBase is RemoteBase {
         usdc.mint(owner, seedUsdc);
         script.seed(
             SeedPool.Config(
-                seeder, pool, address(usdc), address(nvdax), nvdax0, thin, START_PX, seedUsdc, thin ? 300 : 1000
+                seeder, pool, address(usdc), address(nvdax), nvdax0, thin, oraclePx, seedUsdc, thin ? 300 : 1000
             )
         );
     }
@@ -112,8 +201,9 @@ abstract contract PoolCreationBase is RemoteBase {
     ///      NVDAx counted at HyperCore's price.
     function _tradeTo(uint256 price) internal returns (int256) {
         uint160 target = UnwindLib.sqrtPriceAt(price, nvdax0);
-        usdc.mint(attacker, 10_000_000e6);
-        _mintNvdax(attacker, 1_000_000e18);
+        uint256 funds = 2 * _wealth(address(pm)); // enough to buy everything in the pool, either way
+        usdc.mint(attacker, funds);
+        _mintNvdax(attacker, funds * 1e18 / oraclePx);
         uint256 held = _wealth(attacker);
         vm.startPrank(attacker);
         usdc.approve(address(swapRouter), type(uint256).max);
@@ -132,7 +222,7 @@ abstract contract PoolCreationBase is RemoteBase {
 
     /// @dev What `who` holds, with NVDAx counted at HyperCore's price.
     function _wealth(address who) internal view returns (uint256) {
-        return usdc.balanceOf(who) + Units.value(nvdax.balanceOf(who), START_PX);
+        return usdc.balanceOf(who) + Units.value(nvdax.balanceOf(who), oraclePx);
     }
 }
 
