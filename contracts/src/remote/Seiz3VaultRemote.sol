@@ -57,7 +57,7 @@ contract Seiz3VaultRemote is
     using WithdrawQueueLib for WithdrawQueueLib.Queue;
 
     // ─── pause flags ──────────────────────────────────────────────────────
-    uint8 public constant PAUSE_HEDGE = 1; // hedge not confirmed after maxTries; cleared by a matching sync
+    uint8 public constant PAUSE_HEDGE = 1; // no hedge after maxTries, or no margin for one; cleared by a matching sync
     uint8 public constant PAUSE_MARGIN = 2; // perp margin below buffer; cleared by a sync once topped up
     uint8 public constant PAUSE_OWNER = 4; // emergency stop; only `unpause` clears it
     uint8 public constant PAUSE_FUNDING = 8; // the operator is moving margin (`startMarginMove`); ends with `unpause`
@@ -339,6 +339,8 @@ contract Seiz3VaultRemote is
     ///         liquidation order, a dropped unwind order and a double fill all heal the same way.
     /// @dev With orders in flight it waits for the gateway to acknowledge every one (`settled`): the snapshot it then
     ///      reads was taken after HyperCore saw them.
+    ///      It never asks for a short the hedge account can't open: HyperCore would reject it, and every sale would wait
+    ///      for that order. The vault stays paused with nothing in flight, until a sync finds the margin.
     function syncHedge() external nonReentrant {
         Pending memory p = pendingHedge;
         RiskParams.Params memory r = risk.get();
@@ -347,20 +349,27 @@ contract Seiz3VaultRemote is
             if (block.timestamp < uint256(p.sentAt) + r.orderDelaySec || !gateway.settled()) revert TooEarly();
         }
 
-        int64 actual = gateway.position(address(this), perpIndex).szi;
+        int64 actual = _shortOnCore();
         confirmedShort = actual;
         int64 target = _target();
         int64 gap = target - actual; // < 0: need more short, > 0: over-short
-
         uint64 corePx = _oraclePx();
-        _checkMargin(actual, corePx, r);
+        bool hedged = _isHedged(target, gap, corePx, r);
+        bool more = !hedged && gap < 0; // this call asks for more short
 
-        if (_isHedged(target, gap, corePx, r)) {
-            if (p.delta != 0) {
-                delete pendingHedge;
-                emit HedgeConfirmed(actual, target);
-            }
+        // the margin has to cover the short it asks for, not just what HyperCore left of the last one
+        bool carried = _checkMargin(more ? target : actual, corePx, r);
+        bool refused = more && !carried;
+
+        if (hedged) {
+            if (p.delta != 0) emit HedgeConfirmed(actual, target);
             _clearPause(PAUSE_HEDGE);
+        } else if (refused || p.tries >= r.maxTries) {
+            _setPause(PAUSE_HEDGE);
+            emit HedgeStuck(gap);
+        }
+        if (hedged || refused) {
+            delete pendingHedge;
             return;
         }
 
@@ -370,10 +379,6 @@ contract Seiz3VaultRemote is
             hedgeId = _newHedgeId();
             tries = 1;
         } else {
-            if (p.tries >= r.maxTries) {
-                _setPause(PAUSE_HEDGE);
-                emit HedgeStuck(gap);
-            }
             tries = p.tries == type(uint8).max ? p.tries : p.tries + 1;
         }
         _sendHedge(gap, corePx, tries, r);
@@ -606,6 +611,7 @@ contract Seiz3VaultRemote is
     ///      half the cap, first. Shorts in flight count toward the cap and the margin, so a run of liquidations leaves no
     ///      more stock unhedged than one may, and it stays short: each is at least as big as all before it together.
     ///      A short being retried holds up every liquidation: HyperCore didn't fill it, so the vault buys nothing more.
+    ///      So does one that `syncHedge` found missing and the account has no margin for.
     ///      A buy-back in flight doesn't block: if it did, anyone could buy a little stock from the hook to keep the
     ///      vault out of a liquidation and take it themselves. The margin check allows for a buy-back that never
     ///      fills: `confirmedShort` still counts the short it is closing.
@@ -619,6 +625,8 @@ contract Seiz3VaultRemote is
         if (sz == 0) revert ZeroSize();
 
         RiskParams.Params memory r = risk.get();
+        // stock whose short HyperCore closed gets it back first: the checks below don't count it
+        if (confirmedShort + p.delta > _target() + int64(r.maxUnhedged)) revert HedgeDrift();
         if (!coreFunded) revert CoreAccountMissing(); // `coreMargin` must be booked before the hedge earns or loses
 
         corePx = _oraclePx();
@@ -677,7 +685,7 @@ contract Seiz3VaultRemote is
     /// @dev The short on Core, and the most NVDAx that can be sold before the short is more than `maxUnhedged` over the
     ///      stock. 0 when it is at that limit already.
     function _saleLimit(uint256 inv, RiskParams.Params memory r) internal view returns (int64 actual, uint256 most) {
-        actual = gateway.position(address(this), perpIndex).szi;
+        actual = _shortOnCore();
         int64 gap = _target() - actual; // > 0: over the stock, e.g. by what HyperCore didn't fill of a buy-back
         uint64 room = r.maxUnhedged;
         // never sell stock the short doesn't cover: the confirmed hedge must still be in place on Core
@@ -702,10 +710,14 @@ contract Seiz3VaultRemote is
         }
     }
 
-    /// @dev Refreshes `marginFloat` and sets or clears PAUSE_MARGIN for the short as it stands on Core.
-    function _checkMargin(int64 actual, uint64 corePx, RiskParams.Params memory r) internal {
+    /// @dev Refreshes `marginFloat` and sets or clears PAUSE_MARGIN for a short of `szi`.
+    /// @return carried whether the account can open that short at `leverage`, even with less than `marginBufferBps` to
+    ///         spare. The buffer only decides about the pause: once it is thin, a short is still safer than bare stock.
+    function _checkMargin(int64 szi, uint64 corePx, RiskParams.Params memory r) internal returns (bool carried) {
         uint256 value = _dexAccountValue();
-        uint256 required = _requiredMargin(_shortNotional(actual, _corePxUsdc(corePx)), r);
+        uint256 notional = _shortNotional(szi, _corePxUsdc(corePx));
+        uint256 required = _requiredMargin(notional, r);
+        carried = value >= notional / r.leverage; // rounded like `required`, so never false while `ok`
         bool ok = value >= required;
         marginFloat = value;
         if (ok) _clearPause(PAUSE_MARGIN);
@@ -754,6 +766,11 @@ contract Seiz3VaultRemote is
     function _oraclePx() internal view returns (uint64 px) {
         px = gateway.oraclePx(perpIndex);
         if (px == 0) revert HyperCoreGateway.UnknownAsset(perpIndex);
+    }
+
+    /// @dev The hedge account's position through the gateway, in Core size units (negative = short).
+    function _shortOnCore() internal view returns (int64) {
+        return gateway.position(address(this), perpIndex).szi;
     }
 
     /// @dev Isolated margin on a HIP-3 DEX: account value there already includes the position's uPnL.
