@@ -63,7 +63,7 @@ export interface VaultState {
   readonly pendingHedge: PendingHedge;
   readonly inventory: bigint;
   readonly confirmedShort: bigint;
-  /** vault.pauseFlags(): 1 hedge stuck, 2 margin low, 4 owner. 0 = not paused. */
+  /** vault.pauseFlags(): 1 hedge stuck, 2 margin low, 4 owner, 8 margin on the move (with 4). 0 = not paused. */
   readonly pauseFlags: bigint;
   readonly lastUnwindAt: bigint;
   /** usdc.balanceOf(vault) */

@@ -11,3 +11,10 @@ Came up with audit finding 02 (a hook purchase blocks the vault's next liquidati
 - **Checked:** on a local stack on 2026-12-29 with a 10-second cooldown, the breaker stayed open for 149 seconds, until the run was stopped, and the keeper tried nothing.
 - **To do:** while the breaker is open and the cooldown is running, do nothing. After that, let one send through: success closes the breaker, failure starts another cooldown. With a cooldown of 0 it should still wait for a restart. Start with a failing test for the check in the tick loop; the `Breaker` class itself already has tests.
 - **Until then:** restart the keeper when its `/health` endpoint says `breaker-open`.
+
+## Nothing tells the operator that LPs are waiting for the hedge's gain
+
+Came up with audit finding 04 (the share price counts USDC that the vault cannot pay).
+
+- **Problem:** what the hedge earns stays on HyperCore until the operator pays it in (`scripts/base-stack.sh <net> pay-gain`). Until then the last LPs out wait in the queue. Only `base-stack.sh status` shows it.
+- **To do:** in [`alerts.ts`](packages/bots/src/alerts.ts), alert when `queuedShares()` and `hedgeGain()` are both above zero. Vaults deployed before finding 04's fix don't have `hedgeGain()`, so add it together with the redeploy.

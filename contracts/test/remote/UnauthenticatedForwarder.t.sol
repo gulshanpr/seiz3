@@ -120,7 +120,7 @@ contract TrustingTheSimulationForwarderTest is ForgedSnapshotBase {
 
         _post(gateway.executedNonce()); // the relayer's next true snapshot: the price is back, the USDC is not
         assertLe(vault.maxWithdraw(lp), 1, "nothing left for the LP to withdraw");
-        assertGe(lpValueBefore - vault.previewRedeem(lpShares), LP_DEPOSIT, "the LP lost at least the cash deposit");
+        assertGe(lpValueBefore - vault.previewRedeem(lpShares), LP_DEPOSIT - 1, "the LP lost the cash deposit");
     }
 
     function test_pinningTheWorkflowDoesNotHelp() public {

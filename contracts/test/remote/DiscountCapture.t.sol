@@ -260,8 +260,8 @@ contract DiscountCaptureTest is RemoteBase {
 
     // ─── helpers ──────────────────────────────────────────────────────────
 
-    /// @dev The worst case while a discount vests: the LP has withdrawn all it can, HyperCore closed the short and took
-    ///      the margin, and the stock fell to `px`. What is left is the 500 USDC reserve and 40 NVDAx.
+    /// @dev The worst case while a discount vests: the LP has withdrawn all it can, HyperCore closed the short before it
+    ///      earned anything, and the stock fell to `px`. What is left is the 500 USDC reserve and 40 NVDAx.
     function _wreck(uint256 px) internal returns (uint256 left) {
         _liquidate(SEIZE);
         _relay();
@@ -270,7 +270,7 @@ contract DiscountCaptureTest is RemoteBase {
         vm.prank(lp);
         vault.redeem(shares, lp, lp);
         core.forcePosition(hedge, 0, 0);
-        core.forceDexBalance(hedge, 0);
+        core.forceDexBalance(hedge, CORE_MARGIN);
         _setPrice(px);
         left = usdc.balanceOf(address(vault)) + Units.value(SEIZE, px);
     }
