@@ -297,6 +297,12 @@ abstract contract RemoteBase is Test {
         vm.warp(block.timestamp + secs);
     }
 
+    /// @dev `secs` later, with a fresh snapshot: the vault reverts on one older than two minutes.
+    function _wait(uint256 secs) internal {
+        _nextBlock(secs - 1);
+        _post(gateway.executedNonce()); // one second on its own
+    }
+
     /// @dev Move both the lending oracle and HyperCore's oracle/mark, and let the relayer report it.
     function _setPrice(uint256 usd6) internal {
         vm.prank(owner);
@@ -354,6 +360,11 @@ abstract contract RemoteBase is Test {
 
     function _raw(uint256 usd6) internal pure returns (uint64) {
         return uint64(usd6 / 10 ** SZ_DEC);
+    }
+
+    /// @dev What `who` would get for all its shares at the current share price.
+    function _worth(address who) internal view returns (uint256) {
+        return vault.previewRedeem(vault.balanceOf(who));
     }
 
     function _pending() internal view returns (int64 delta, uint8 tries) {

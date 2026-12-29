@@ -260,12 +260,6 @@ contract DiscountCaptureTest is RemoteBase {
 
     // ─── helpers ──────────────────────────────────────────────────────────
 
-    /// @dev `secs` later, with a fresh snapshot: the vault reverts on one older than two minutes.
-    function _wait(uint256 secs) internal {
-        _nextBlock(secs - 1);
-        _post(gateway.executedNonce()); // one second on its own
-    }
-
     /// @dev The worst case while a discount vests: the LP has withdrawn all it can, HyperCore closed the short and took
     ///      the margin, and the stock fell to `px`. What is left is the 500 USDC reserve and 40 NVDAx.
     function _wreck(uint256 px) internal returns (uint256 left) {
@@ -279,10 +273,5 @@ contract DiscountCaptureTest is RemoteBase {
         core.forceDexBalance(hedge, 0);
         _setPrice(px);
         left = usdc.balanceOf(address(vault)) + Units.value(SEIZE, px);
-    }
-
-    /// @dev What `who` would get for all its shares at the current share price.
-    function _worth(address who) internal view returns (uint256) {
-        return vault.previewRedeem(vault.balanceOf(who));
     }
 }
