@@ -154,10 +154,12 @@ type StateOverrides = Omit<Partial<VaultState>, "risk" | "market" | "pendingHedg
   pendingHedge?: Partial<PendingHedge>;
 };
 
+/** Stock comes with its short, one Core size unit per 0.001 NVDAx, unless `confirmedShort` says otherwise. */
 export function makeState(overrides: StateOverrides = {}): VaultState {
   const { risk, market, pendingHedge, ...rest } = overrides;
   return {
     ...baseState,
+    confirmedShort: -((rest.inventory ?? baseState.inventory) / 10n ** 15n),
     ...rest,
     risk: { ...baseRisk, ...risk },
     market: { ...baseMarket, ...market },

@@ -13,7 +13,8 @@
  *
  * `decide(state, now) -> Action | null` priority order (first match wins):
  *   1. syncHedge      pending delta != 0, later block, order delay elapsed
- *   2. syncHedge      paused for hedge/margin, nothing pending, no shortfall: only a sync clears it
+ *   2. syncHedge      nothing pending, and paused for hedge/margin with no shortfall (only a sync clears it), or not
+ *                     paused with stock that has no short (the vault buys nothing more until it has)
  *   3. liquidate      not paused, borrower LTV > LLTV
  *   4. unwindStep     inventory > 0, cooldown elapsed (also under a margin pause: it raises cash)
  *   With 3 and 4 both possible they take turns by block: the vault may refuse the liquidation for a reason the keeper
@@ -234,6 +235,19 @@ export function waitsForShort(seized: bigint, state: Pick<VaultState, "pendingHe
   return inFlight > 0n && (state.pendingHedge.tries > 1n || seized < inFlight);
 }
 
+/**
+ * Whether more stock than `maxUnhedged` has no short, counting orders in flight (the vault's HedgeDrift on a
+ * liquidation). HyperCore closed the short, and the vault sends no new one until the hedge account can carry it.
+ */
+export function lacksShort({
+  inventory,
+  confirmedShort,
+  pendingHedge,
+  risk,
+}: Pick<VaultState, "inventory" | "confirmedShort" | "pendingHedge" | "risk">): boolean {
+  return inventory / CORE_SIZE_UNIT + confirmedShort + pendingHedge.delta > risk.maxUnhedged;
+}
+
 /** The vault's TooSmall, with the Core oracle as far under Morpho's price as its band allows. */
 export function belowMinimum(
   seized: bigint,
@@ -437,6 +451,12 @@ export function evaluate(state: VaultState, now: bigint): Decision {
     return { action: { kind: "syncHedge" }, reason: "clear-pause" };
   }
 
+  //    Stock without its short needs a sync too: `unpause` clears the flags after a top-up, and nothing is pending.
+  //    That sync sends the short or pauses the vault, so it is never repeated for nothing.
+  if (state.pauseFlags === 0n && lacksShort(state)) {
+    return { action: { kind: "syncHedge" }, reason: "short-missing" };
+  }
+
   // 3. New liquidation, only when not paused.
   const liquidation = pickLiquidation(state);
   const unwindDue =
@@ -472,9 +492,9 @@ function syncWait(state: VaultState, now: bigint): "wait-same-block" | "wait-ord
   return null;
 }
 
-/** The first borrower under water with a size the vault takes; none while the vault is paused. */
+/** The first borrower under water with a size the vault takes; none while it is paused or has stock without a short. */
 function pickLiquidation(state: VaultState): Action | null {
-  if (state.pauseFlags !== 0n) return null;
+  if (state.pauseFlags !== 0n || lacksShort(state)) return null;
   for (const borrower of state.borrowers) {
     if (!isLiquidatable(borrower, state.market.price, state.market.lltv)) continue;
     const seizedAssets = maxSeized(borrower, state);
@@ -519,11 +539,12 @@ export function guards(action: Action, state: VaultState, now: bigint): GuardRes
   }
 }
 
-/** Timing only matters with an order in flight; without one, a sync is worth sending only to clear a pause. */
+/** Timing only matters with an order in flight; without one, a sync only clears a pause or sends a missing short. */
 function guardSync(state: VaultState, now: bigint): GuardResult {
   const pending = state.pendingHedge;
   if (pending.delta === 0n) {
-    return (state.pauseFlags & (PAUSE_HEDGE | PAUSE_MARGIN)) !== 0n ? ok : fail("no-pending-hedge");
+    const due = (state.pauseFlags & (PAUSE_HEDGE | PAUSE_MARGIN)) !== 0n || lacksShort(state);
+    return due ? ok : fail("no-pending-hedge");
   }
   if (state.blockNumber <= pending.sentBlock) return fail("same-block");
   if (now < pending.sentAt + state.risk.orderDelaySec) return fail("order-delay");
@@ -536,6 +557,7 @@ function guardLiquidate(
 ): GuardResult {
   if (state.pauseFlags !== 0n) return fail("vault-paused");
   if (waitsForShort(action.seizedAssets, state)) return fail("hedge-pending");
+  if (lacksShort(state)) return fail("short-missing");
   if (!sameHex(action.marketId, state.market.id)) return fail("market-mismatch");
 
   const borrower = findBorrower(state.borrowers, action.borrower);

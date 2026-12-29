@@ -83,11 +83,12 @@ describe("executor: verifyEffect", () => {
   it("takes a liquidation next to a buy-back only with its own short sent", () => {
     const pendingHedge = readyPending({ delta: 1n, sentBlock: 999n });
     const before = makeState({ inventory: NVDAX(1), pendingHedge });
+    const { confirmedShort } = before; // the new short isn't confirmed yet, or was never sent
     const short = readyPending({ sentBlock: 1001n });
 
-    const hedged = makeState({ inventory: NVDAX(10), pendingHedge: short });
+    const hedged = makeState({ inventory: NVDAX(10), confirmedShort, pendingHedge: short });
     expect(verifyEffect(before, hedged, liquidation).ok).toBe(true);
-    const unhedged = makeState({ inventory: NVDAX(10), pendingHedge });
+    const unhedged = makeState({ inventory: NVDAX(10), confirmedShort, pendingHedge });
     expect(verifyEffect(before, unhedged, liquidation).ok).toBe(false);
   });
 
