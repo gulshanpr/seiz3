@@ -265,6 +265,7 @@ export type GuardReason =
   | "zero-size"
   | "size-exceeds-collateral"
   | "size-exceeds-max-liquidation"
+  | "size-exceeds-margin"
   | "size-exceeds-debt"
   | "size-exceeds-cash"
   | "size-below-minimum"
