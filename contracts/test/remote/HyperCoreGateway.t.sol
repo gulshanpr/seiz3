@@ -197,8 +197,12 @@ contract HyperCoreGatewayTest is Test {
         g.onReport("", abi.encode(_snap(uint64(block.timestamp), -1000, 0)));
         _relay(_snap(uint64(block.timestamp - 4), -1000, 1));
         assertEq(g.executedNonce(), 1);
-        assertTrue(g.settled());
         assertEq(g.lastSnapshot().observedAt, block.timestamp, "the newer DON state stays");
+        assertFalse(g.settled(), "it came before the acknowledgement: only a later one settles the order");
+
+        vm.warp(block.timestamp + 1);
+        _relay(_snap(uint64(block.timestamp), -1000, 1));
+        assertTrue(g.settled());
     }
 
     // ─── CRE ──────────────────────────────────────────────────────────────
