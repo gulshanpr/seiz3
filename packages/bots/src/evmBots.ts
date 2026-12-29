@@ -121,8 +121,8 @@ async function approveOnce(token: Address, spender: Address): Promise<void> {
  * on the oracle, so the buyer first bids the curve just past the ask (buy pressure, through PoolSeeder), then buys
  * through the public swap router. The pool bot sells the curve back to the oracle on its next round.
  */
-/** BUYER_EACH_LIQUIDATION: when the vault's current stock arrived (block time), and the inventory seen last round. */
-let stockSince: bigint | null = null;
+/** BUYER_EACH_LIQUIDATION: whether the vault got stock and has sold none of it yet, and the inventory seen last round. */
+let unsoldStock = false;
 let lastInventory = 0n;
 
 export async function buyFromVault(): Promise<void> {
@@ -137,12 +137,12 @@ export async function buyFromVault(): Promise<void> {
     read<number>(dep.riskParams, riskParamsAbi, "cooldown"),
     client.getBlock(),
   ]);
-  if (inventory === 0n) stockSince = null;
-  else if (inventory > lastInventory) stockSince = block.timestamp; // a liquidation handed the vault new stock
+  if (inventory > lastInventory) unsoldStock = true; // a liquidation handed the vault new stock
+  else if (inventory < lastInventory) unsoldStock = false; // a buyer or the keeper's push took some
   lastInventory = inventory;
   // BUYER_EACH_LIQUIDATION: the first buy from each liquidation's stock goes out at once, inside the keeper's buyer
   // window (BUYER_WINDOW_SEC), so every liquidation sells to a buyer through the hook before anything is pushed
-  const firstFromNewStock = env.BUYER_EACH_LIQUIDATION && stockSince !== null && lastUnwindAt < stockSince;
+  const firstFromNewStock = env.BUYER_EACH_LIQUIDATION && unsoldStock;
   if (!firstFromNewStock && Date.now() - lastBuyAt < env.BUYER_INTERVAL_MS) return;
   // nothing to sell, or a buy-back still in flight: the hook wouldn't sell either
   if (inventory === 0n || pending[0] !== 0n || paused) return;

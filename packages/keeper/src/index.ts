@@ -208,7 +208,7 @@ async function main(): Promise<void> {
     }
 
     // buyers first: new stock from a liquidation goes to the hook's buyers before any of it is pushed into the pool
-    if (decision.action.kind === "unwindStep" && buyerWindow.holds(state.lastUnwindAt, now)) {
+    if (decision.action.kind === "unwindStep" && buyerWindow.holds(now)) {
       telemetry.decision(decision.action.kind, "buyer-window");
       logDecision(state, scan, decision, "buyer-window", null, { secondsLeft: buyerWindow.remaining(now) });
       return;
