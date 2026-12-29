@@ -5,11 +5,13 @@ import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
+import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {Units} from "../../src/libs/Units.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
-/// @notice Audit finding 08: the vault and its hook check the hedge only as it stands before a sale. A short that is
-///         already `maxUnhedged` over the stock passes, and the sale then adds up to `maxUnhedged` more.
+/// @notice Audit finding 08: the vault and its hook checked the hedge only as it stood before a sale. A short already
+///         `maxUnhedged` over the stock passed, and the sale then added up to `maxUnhedged` more. Now the hook sells only
+///         what keeps the short within the limit, and the vault refuses anything beyond that.
 /// @dev Each test starts with the vault Idle, 40 NVDA of stock and a short of 40.
 contract HookFillDriftTest is RemoteBase {
     int64 internal constant MAX = 2000; // maxUnhedged in Core size units: 2 NVDA
@@ -25,11 +27,11 @@ contract HookFillDriftTest is RemoteBase {
         assertEq(risk.get().maxUnhedged, uint64(MAX));
     }
 
-    // ─── proof of concept: these pass on the vulnerable contracts ─────────
+    // ─── the short no longer ends up twice the limit over the stock ───────
 
     /// @dev HyperCore rejects one buy-back (an IOC order that finds no ask). The sync accepts the 2 NVDA that leaves,
-    ///      since it is within the limit, and the hook sells the next buyer 2 more.
-    function test_poc_twoPurchasesLeaveTheShortTwiceTheLimitOverTheStock() public {
+    ///      since it is within the limit. The hook used to sell the next buyer 2 more on top.
+    function test_hookFill_sellsNothingWhileTheShortIsAtTheLimit() public {
         _buy(2e18);
         core.setDropNext(1);
         _relay();
@@ -39,20 +41,18 @@ contract HookFillDriftTest is RemoteBase {
         assertEq(delta, 0);
 
         (uint256 capacity,,,) = hook.quote();
-        assertEq(capacity, 2e18, "the hook still offers a full fill");
+        assertEq(capacity, 0, "no room for a sale");
         _buy(2e18);
-        assertEq(vault.inventory(), SEIZE - 4e18, "the vault sold it");
-        assertEq(_overShort(), 2 * MAX, "twice the limit");
+        assertEq(nvdax.balanceOf(buyer), 4e18, "the buyer is served by the curve");
+        assertEq(vault.inventory(), SEIZE - 2e18, "not by the vault");
+        assertEq(_overShort(), MAX);
     }
 
-    /// @dev The vault doesn't catch it either: its own check has the same gap.
-    function test_poc_theVaultAcceptsTheSaleToo() public {
+    /// @dev The vault doesn't rely on the hook for it.
+    function test_onHookFill_refusesASaleWhileTheShortIsAtTheLimit() public {
         _forceOverShort(MAX);
-        uint256 paid = Units.value(2e18, CRASH_PX);
-        usdc.mint(address(vault), paid);
-        vm.prank(address(hook));
-        vault.onHookFill(2e18, paid);
-        assertEq(_overShort(), 2 * MAX, "twice the limit");
+        _expectVaultRefuses(1e15);
+        _expectVaultRefuses(2e18);
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
@@ -71,6 +71,13 @@ contract HookFillDriftTest is RemoteBase {
             PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
             ""
         );
+    }
+
+    /// @dev The hook's call to the vault, for a sale it wouldn't make itself.
+    function _expectVaultRefuses(uint256 sold) internal {
+        vm.prank(address(hook));
+        vm.expectRevert(ISeiz3Vault.HedgeDrift.selector);
+        vault.onHookFill(sold, Units.value(sold, CRASH_PX));
     }
 
     /// @dev HyperCore's short, `units` larger than the stock (smaller if negative), and a snapshot that shows it.

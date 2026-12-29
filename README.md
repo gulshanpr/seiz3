@@ -64,15 +64,15 @@ The vault's NVDAx/USDC pool carries [`Seiz3HookRemote`](contracts/src/remote/Sei
 | --- | --- |
 | Deployed on Base Sepolia | hook [`0x4fbe407b4320E7ADF1323e86509eaC7097052088`](https://sepolia.basescan.org/address/0x4fbe407b4320E7ADF1323e86509eaC7097052088) on Uniswap's PoolManager [`0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`](https://sepolia.basescan.org/address/0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408) |
 | Permissions: `beforeInitialize`, `beforeSwap`, `beforeSwapReturnDelta` | [`SEIZ3_HOOK_FLAGS`](contracts/src/remote/Seiz3HookRemote.sol#L31) |
-| The fill: price, size, settle, return the delta | [`beforeSwap` 196–221](contracts/src/remote/Seiz3HookRemote.sol#L196-L221), [`_fill` 225–250](contracts/src/remote/Seiz3HookRemote.sol#L225-L250) |
-| What one buy can take, at what ask (also the dashboard's quote) | [`quote` 148–162](contracts/src/remote/Seiz3HookRemote.sol#L148-L162), [`_capacity` 166–185](contracts/src/remote/Seiz3HookRemote.sol#L166-L185) |
-| The vault's side: send the stock, queue the buy-back | [`Seiz3VaultRemote.onHookFill` 437–453](contracts/src/remote/Seiz3VaultRemote.sol#L437-L453) |
+| The fill: price, size, settle, return the delta | [`beforeSwap` 199–224](contracts/src/remote/Seiz3HookRemote.sol#L199-L224), [`_fill` 228–253](contracts/src/remote/Seiz3HookRemote.sol#L228-L253) |
+| What one buy can take, at what ask (also the dashboard's quote) | [`quote` 149–163](contracts/src/remote/Seiz3HookRemote.sol#L149-L163), [`_capacity` 167–188](contracts/src/remote/Seiz3HookRemote.sol#L167-L188) |
+| The vault's side: send the stock, queue the buy-back | [`Seiz3VaultRemote.onHookFill` 437–456](contracts/src/remote/Seiz3VaultRemote.sol#L437-L456) |
 | Address mining and deploy order (hook → vault → `setVault`) | [`DeployRemote.s.sol` 80–100](contracts/script/DeployRemote.s.sol#L80-L100), [`_deployHook` 123–129](contracts/script/DeployRemote.s.sol#L123-L129), [`DeployHelpers.mineHookSalt` 62–78](contracts/script/DeployHelpers.sol#L62-L78) |
 | Tests | `test_hookFill_sellsToABuyerAndTheBuyBackIsRelayed` in [`RemoteFlow.t.sol`](contracts/test/remote/RemoteFlow.t.sol), and the same against Base Sepolia's PoolManager in [`BaseSepoliaFork.t.sol`](contracts/test/fork/BaseSepoliaFork.t.sol) |
 
 Rules:
 
-- **When it fills.** A fill happens under the same rules as `unwindStep`: no owner pause, no hedge in flight, and the short within `maxUnhedged` of −inventory. One fill is at most `maxUnhedged`, on whole Core size units.
+- **When it fills.** A fill happens under the same rules as `unwindStep`: no owner pause, no hedge in flight, and the short within `maxUnhedged` of −inventory. One fill is at most `maxUnhedged`, on whole Core size units. The short must also be within `maxUnhedged` after the fill: a short already over the stock (HyperCore rejected or part-filled a buy-back) leaves room for less, and at the limit the hook sells nothing until an unwind buys it back.
 - **It leaves the unwind cooldown alone.** The cooldown paces the vault's own sells into the pool (`unwindStep`), and `lastUnwindAt` is the last of those. A fill doesn't wait for it and doesn't restart it: otherwise a buyer of 0.001 NVDA every five minutes would keep the vault from ever unwinding.
 - **When it passes.** The hook sells only when the pool trades at or above its ask, so a buyer never pays more than the curve's price. A fill sets the vault's pending hedge, so the next buyer goes to the curve until `syncHedge` confirms the buy-back. The vault's liquidations don't wait for it.
 - **Ask and fee.** Defaults (`setSettings`):

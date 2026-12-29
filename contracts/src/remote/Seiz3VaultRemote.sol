@@ -429,9 +429,9 @@ contract Seiz3VaultRemote is
 
     /// @notice The pool's hook sold `sold` NVDAx to a buyer at its ask (`Seiz3HookRemote.beforeSwap`) and has paid
     ///         `usdcIn` USDC to the vault. Send the stock to the PoolManager and queue the matching reduce-only buy.
-    /// @dev The same rules as `unwindStep` except the cooldown. The hook checks them first; they are re-checked here
-    ///      because the stock is ours. Only the hook named in `poolKey` may call it, and only at or above the Core
-    ///      oracle price.
+    /// @dev The same rules as `unwindStep` except the cooldown, and the short must still be within `maxUnhedged` of the
+    ///      stock once this sale is out. The hook checks them first; they are re-checked here because the stock is ours.
+    ///      Only the hook named in `poolKey` may call it, and only at or above the Core oracle price.
     ///      The cooldown paces the vault's own sells into the pool. A fill neither waits for it nor restarts it: if it
     ///      did, a buyer of one size unit every few minutes would keep `unwindStep` from ever running.
     function onHookFill(uint256 sold, uint256 usdcIn) external nonReentrant {
@@ -444,6 +444,9 @@ contract Seiz3VaultRemote is
 
         int64 actual = gateway.position(address(this), perpIndex).szi;
         if (_abs(_target() - actual) > r.maxUnhedged) revert HedgeDrift();
+        // the short may be over the stock already, and what is sold adds to that: check the gap this sale leaves too
+        int64 targetAfter = -int64(Units.toCoreSize(inv - sold, szDecimals));
+        if (targetAfter - actual > int64(r.maxUnhedged)) revert HedgeDrift();
         uint64 corePx = _oraclePx();
         if (usdcIn < Units.value(sold, _corePxUsdc(corePx))) revert Slippage();
 
