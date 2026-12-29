@@ -11,6 +11,7 @@ contract VestingLibTest is Test {
     uint256 internal constant MAX_GAIN = 1e18; // a trillion USDC
 
     VestingLib.Schedule internal s;
+    VestingLib.Schedule internal untouched; // the same gain without the loss, to compare with
 
     function setUp() public {
         vm.warp(1_760_000_000);
@@ -106,5 +107,58 @@ contract VestingLibTest is Test {
         }
         skip(PERIOD);
         assertEq(s.locked(), 0);
+    }
+
+    // ─── a loss ───────────────────────────────────────────────────────────
+
+    function test_absorb_takesTheLossAndKeepsTheEnd() public {
+        s.add(1000e6, PERIOD);
+        skip(PERIOD / 4); // 750 left
+        assertEq(s.absorb(150e6), 600e6);
+        assertEq(s.locked(), 600e6);
+        skip(PERIOD / 4);
+        assertEq(s.locked(), 400e6, "what is left goes out evenly until the same end");
+        skip(PERIOD / 2);
+        assertEq(s.locked(), 0);
+    }
+
+    function test_absorb_moreThanIsLockedLeavesNothing() public {
+        assertEq(s.absorb(1e6), 0, "nothing was locked");
+
+        s.add(1000e6, PERIOD);
+        skip(PERIOD / 2);
+        assertEq(s.absorb(501e6), 0);
+        assertEq(s.locked(), 0);
+
+        (uint256 total, uint256 end) = s.add(100e6, PERIOD);
+        assertEq(total, 100e6, "the next gain doesn't pay for an old loss");
+        assertEq(end, vm.getBlockTimestamp() + PERIOD);
+    }
+
+    function test_absorb_afterTheEnd() public {
+        s.add(1000e6, PERIOD);
+        skip(2 * PERIOD);
+        assertEq(s.absorb(1e6), 0);
+        assertEq(s.locked(), 0);
+        skip(PERIOD);
+        assertEq(s.locked(), 0);
+    }
+
+    /// A loss is worth exactly itself: it releases nothing, now or later, that wasn't due anyway.
+    function testFuzz_absorb_takesExactlyTheLoss(uint256 gain, uint256 loss, uint256 waited, uint256 later) public {
+        gain = bound(gain, 1, MAX_GAIN);
+        s.add(gain, PERIOD);
+        untouched.add(gain, PERIOD);
+        skip(bound(waited, 0, 2 * PERIOD));
+        uint256 before = s.locked();
+        loss = bound(loss, 0, MAX_GAIN);
+
+        uint256 left = s.absorb(loss);
+        assertEq(left, before > loss ? before - loss : 0);
+        assertEq(s.locked(), left);
+
+        skip(bound(later, 0, PERIOD));
+        assertLe(left - s.locked(), before - untouched.locked() + 1, "never released faster than without the loss");
+        if (untouched.locked() == 0) assertEq(s.locked(), 0, "nor held back past the end");
     }
 }
