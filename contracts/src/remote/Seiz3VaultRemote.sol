@@ -40,7 +40,7 @@ import {HyperCoreGateway} from "./HyperCoreGateway.sol";
 ///          `syncHedge` waits for the gateway to acknowledge the order (`settled`) before it reads the result;
 ///        - there is no USDC bridge to HyperCore from here: the hedge account is funded on HyperCore, and the margin
 ///          moves (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `addApiWallet`) revert `NoBridge`;
-///        - `activateCore` only starts counting the hedge account, once the gateway has seen it;
+///        - `activateCore` only starts counting the hedge account, once the gateway shows its margin;
 ///        - the margin there is the operator's (`coreMargin`), never the LPs'. What the hedge earns or loses on top is
 ///          theirs, and since it can't be bridged back either, the operator pays a gain here (`payHedgeGain`).
 contract Seiz3VaultRemote is
@@ -527,14 +527,19 @@ contract Seiz3VaultRemote is
         revert NoBridge();
     }
 
-    /// @notice Start counting the hedge account, once the gateway has seen it (fund it on HyperCore first). All it holds
-    ///         now is the operator's margin, so the share price doesn't move; from here on it follows the hedge's result.
-    ///         Calling it again does nothing. The argument (a bridge deposit size) is unused here.
-    function activateCore(uint256) external onlyOwner nonReentrant {
+    /// @notice Start counting the hedge account, once the gateway shows the margin put there (fund it on HyperCore first).
+    ///         All it holds now is the operator's margin, so the share price doesn't move; from here on it follows the
+    ///         hedge's result. Calling it again does nothing.
+    /// @dev The gateway shows the account as it was up to `maxStateAge` ago. Margin sent after that would be missing from
+    ///      `coreMargin` and raise the share price with the next snapshot, for anyone who deposits in between to share.
+    /// @param margin USDC (6 dec) the hedge account holds on HyperCore: all of it, not just the last transfer. Reverts
+    ///        until the gateway shows as much, and on 0.
+    function activateCore(uint256 margin) external onlyOwner nonReentrant {
         if (coreFunded) return;
         if (!gateway.coreUserExists(address(this))) revert CoreAccountMissing();
         coreFunded = true;
         coreMargin = coreUsdc();
+        if (margin == 0 || coreMargin < margin) revert LowMargin();
         emit MarginMoved(coreMargin, true);
     }
 

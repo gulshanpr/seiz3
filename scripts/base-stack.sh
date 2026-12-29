@@ -12,7 +12,7 @@
 #   anvil --port 8546                          # terminal 1
 #   scripts/base-stack.sh local up             # deploy + markets + pools + LP/lender/borrower (~40 s)
 #   scripts/base-stack.sh local relayer        # terminal 2: BACKEND=mock
-#   scripts/base-stack.sh local activate       # once the relayer's first snapshot landed
+#   scripts/base-stack.sh local activate       # waits until the relayer's snapshot shows the hedge account's margin
 #   pnpm --filter @seiz3/keeper risk-engine:stub   # terminal 3
 #   scripts/base-stack.sh local keeper         # terminal 4
 #   scripts/base-stack.sh local price 210      # market C under water: liquidate → relayer shorts → sync
@@ -33,7 +33,7 @@
 #   scripts/base-stack.sh sepolia hedge-status # fund the hedge account on HyperCore (Send USDC in the app), then:
 #   scripts/base-stack.sh sepolia to-xyz 120   # its spot USDC → the xyz DEX (the short's margin)
 #   scripts/base-stack.sh sepolia relayer      # own terminal: BACKEND=hyperliquid
-#   scripts/base-stack.sh sepolia activate
+#   scripts/base-stack.sh sepolia activate     # after the last transfer: waits until the gateway shows all of it
 #   scripts/base-stack.sh sepolia margin 50    # later top-ups (or -50): move USDC on HyperCore only while this runs, or
 #                                              # the share price counts it as the LPs'
 #   scripts/base-stack.sh sepolia pay-gain     # pay the LPs what the hedge earned on HyperCore (best once flat)
@@ -300,18 +300,37 @@ relayer() {
     HEARTBEAT_MS=${HEARTBEAT_MS:-10000} exec pnpm --silent --filter @seiz3/relayer start
 }
 
-# the vault starts counting the hedge account's HyperCore USDC once the gateway has seen the account
+# what the hedge account holds on HyperCore right now, USDC 6 dec: asked there, not the gateway, which trails behind
+hedge_usdc6() {
+  if sim; then
+    call "$(json "$INFRA_JSON" core)" "accountValue(address)(uint256)" "$HEDGE"
+  else
+    hedge_admin snapshot | node -e '
+      let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        const { accountValue, spotUsdcWei } = JSON.parse(s);
+        console.log(String(BigInt(accountValue) + BigInt(spotUsdcWei) / 100n));
+      });'
+  fi
+}
+
+# the vault starts counting the hedge account's HyperCore USDC once the gateway shows all of it. The vault refuses a
+# snapshot from before the last transfer: that margin would come in later, as the LPs'
 activate() {
-  local vault gateway
+  local vault margin behind reason
   vault=$(json "$DEP_JSON" vault)
-  gateway=$(json "$DEP_JSON" hyperCoreGateway)
-  until [[ $(call "$gateway" "coreUserExists(address)(bool)" "$vault") == true ]]; do
-    echo "waiting for the relayer's first snapshot of $HEDGE (scripts/base-stack.sh $NET relayer)…"
+  margin=$(hedge_usdc6)
+  [[ $margin != 0 ]] || { echo "nothing on HyperCore for $HEDGE: fund it first" >&2; exit 1; }
+  # what the vault says while the gateway is behind HyperCore; waiting helps with nothing else
+  behind="$(cast sig "CoreAccountMissing()")|$(cast sig "LowMargin()")|$(cast sig "StaleState(uint64)")"
+  until reason=$(cast call "$vault" "activateCore(uint256)" "$margin" --from "$DEPLOYER" --rpc-url "$RPC" 2>&1); do
+    [[ $reason =~ $behind ]] || { echo "$reason" >&2; exit 1; }
+    echo "waiting for the relayer to show the $(usd "$margin") USDC of $HEDGE (scripts/base-stack.sh $NET relayer)…"
     sleep 3
+    margin=$(hedge_usdc6) # it may have moved: another transfer, or a short left open there
   done
-  send "$vault" "activateCore(uint256)" 0
-  echo "vault counts the hedge account: coreUsdc $(usd "$(call "$vault" "coreUsdc()(uint256)")") USDC," \
-    "totalAssets $(usd "$(call "$vault" "totalAssets()(uint256)")")"
+  send "$vault" "activateCore(uint256)" "$margin"
+  echo "vault counts the hedge account: coreUsdc $(usd "$(call "$vault" "coreUsdc()(uint256)")") USDC, operator margin" \
+    "$(usd "$(call "$vault" "coreMargin()(uint256)")"), totalAssets $(usd "$(call "$vault" "totalAssets()(uint256)")")"
 }
 
 # margin <usdc>: the operator adds margin on HyperCore, or takes some out (margin -50). The vault is paused and its share

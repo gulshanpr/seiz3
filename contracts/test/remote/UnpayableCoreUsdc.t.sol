@@ -154,7 +154,7 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         vm.expectEmit(address(v));
         emit ISeiz3Vault.MarginMoved(CORE_MARGIN, true);
         vm.prank(owner);
-        v.activateCore(0);
+        v.activateCore(CORE_MARGIN);
         assertEq(v.coreUsdc(), CORE_MARGIN);
         assertEq(v.totalAssets(), LP_DEPOSIT);
         assertEq(v.previewRedeem(shares), LP_DEPOSIT);

@@ -91,11 +91,29 @@ Came up with audit finding 14 (a liquidation at the margin limit pauses the vaul
 - **To do with the redeploy:** start the new keeper before the new vault, or together with it. It works with the old vault too, but the old keeper gets stuck on a borrower the margin can't carry and stops selling stock. Two faucet drips at once need about 190 USDC on the hedge account: add it before `activate`, or later with `scripts/base-stack.sh sepolia margin <usdc>`.
 - **To do in the bots:** raise the default of `ALERT_CORE_USDC` to 100.
 
+## Margin moved by hand can still raise the share price
+
+Came up with audit finding 15 (activation adds the hedge margin to the share price) and belongs to finding 21. This one is in the contracts. It can't happen with `scripts/base-stack.sh <net> margin <usdc>`, which does the steps in order and waits.
+
+- **Problem:** there are two ways to get it wrong by hand. The operator sends margin without [`startMarginMove`](contracts/src/remote/Seiz3VaultRemote.sol#L550), or calls [`unpause`](contracts/src/remote/Seiz3VaultRemote.sol#L580) before the gateway shows the transfer. Either way the next snapshot counts the top-up as the hedge's gain, and whoever deposited just before it takes a part.
+- **Cause:** `unpause` books what the gateway shows, which can be up to `maxStateAge` (120 seconds) old. It isn't told how much was sent.
+- **Checked:** in Foundry tests on 2026-12-30, a depositor as large as the only other LP left with half of the top-up both ways, paid with the other LP's USDC. With the steps in order it gained nothing.
+- **To do:** give `startMarginMove` the amount, as `activateCore` has now, and let `unpause` revert until the gateway shows it. An open short's result and the fees blur the amount, so allow for that (the script counts half of it as shown). The contract can't see margin sent without `startMarginMove`: the bots could raise an alert for it.
+- **Until then:** move margin only with the script.
+
+## The new `activate` hasn't run on Base Sepolia yet
+
+Came up with audit finding 15 too. The live vault was activated with the old code and can't be upgraded, so the fix arrives with the redeploy.
+
+- **What changed:** `scripts/base-stack.sh sepolia activate` now reads the hedge account's balance from HyperCore, passes it to `activateCore` and waits until the gateway shows it. `activateCore(0)` reverts with `LowMargin`.
+- **Checked:** the whole command on a local stack with the real relayer, and reading a balance from HyperCore's testnet. Not the two together.
+- **To do with the redeploy:** fund the hedge account, start the relayer, run `activate`, and check that the "operator margin" it prints is all that the hedge account holds. Do this before LPs deposit.
+
 ## The vault is close to the contract size limit
 
 Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything yet: the fixes for 14 to 17 fit together.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 174 left with the fixes up to 14. Measured on 2026-12-30 with the open branches merged on top: 129 left with 15, 124 with 16 and 81 with 17. Findings 18, 19 and 20 don't change the vault. 22, 27 and 28 still might.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 129 left with the fixes up to 15. Measured on 2026-12-30 with the open branches merged on top: 124 left with 16 and 81 with 17. Findings 18, 19 and 20 don't change the vault. 22, 27 and 28 still might.
 - **To do when a fix doesn't fit:** remove the five functions that only revert with [`NoBridge`](contracts/src/remote/Seiz3VaultRemote.sol#L134) (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`), three of them also from [`ISeiz3Vault`](contracts/src/interfaces/ISeiz3Vault.sol). Only `test_marginMoves_haveNoBridge` calls them. That leaves 311 bytes instead of 81.
 - **If that isn't enough:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
