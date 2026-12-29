@@ -6,7 +6,11 @@ import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
+import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
+import {RiskParams} from "../../src/RiskParams.sol";
+import {HedgeLib} from "../../src/libs/HedgeLib.sol";
 import {Units} from "../../src/libs/Units.sol";
+import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
 import {Seiz3VaultRemote} from "../../src/remote/Seiz3VaultRemote.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
@@ -101,11 +105,154 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         assertEq(vault.inventory(), SEIZE - 2e18 + SEIZE);
     }
 
+    // ─── what still waits ─────────────────────────────────────────────────
+
+    /// @dev One short at a time, or a run of liquidations could leave more than `maxLiquidation` unhedged.
+    function test_liquidate_waitsForAShortInFlight() public {
+        rival.buy(DUST);
+        _liquidateSecond(DUST);
+
+        vm.prank(keeper);
+        vm.expectRevert(ISeiz3Vault.HedgePending.selector);
+        vault.liquidate(market, borrower2, DUST);
+
+        _relay();
+        _sync();
+        _liquidateSecond(DUST);
+    }
+
+    function test_sales_waitForABuyBackAndForAShort() public {
+        rival.buy(DUST);
+        _assertCannotSell();
+        _liquidateSecond(SEIZE);
+        _assertCannotSell();
+    }
+
+    // ─── both orders settle ───────────────────────────────────────────────
+
+    function test_syncHedge_confirmsTheBuyBackAndTheShortTogether() public {
+        rival.buy(1.5e18);
+        uint128 buyBackCloid = HedgeLib.makeCloid(vault.hedgeId(), 1);
+        _liquidateSecond(SEIZE);
+
+        uint64 n = gateway.actionCount();
+        HyperCoreGateway.Order memory buyBack = gateway.orders(n - 1);
+        assertTrue(buyBack.isBuy && buyBack.reduceOnly);
+        assertEq(buyBack.cloid, buyBackCloid, "the buy-back is still queued, ahead of the short");
+        HyperCoreGateway.Order memory short_ = gateway.orders(n);
+        assertFalse(short_.isBuy);
+        assertEq(short_.cloid, HedgeLib.makeCloid(vault.hedgeId(), 1));
+        assertNotEq(short_.cloid, buyBack.cloid, "HyperCore sees two orders");
+
+        _relay();
+        assertEq(core.szi(hedge), -78_500, "40 - 1.5 + 40 NVDA");
+        vm.expectEmit(address(vault));
+        emit ISeiz3Vault.HedgeConfirmed(-78_500, -78_500);
+        _sync();
+        assertEq(vault.confirmedShort(), -78_500);
+        assertEq(uint8(vault.hedgeState()), uint8(ISeiz3Vault.HedgeState.Idle));
+    }
+
+    function test_syncHedge_waitsForBothOrders() public {
+        rival.buy(1.5e18);
+        _liquidateSecond(SEIZE);
+        uint64 n = gateway.actionCount();
+        _placeAndFill(n - 1, 10_000);
+        _nextBlock(60); // long past orderDelaySec
+        _post(n - 1); // the relayer has only got to the buy-back
+
+        assertFalse(vault.canSync());
+        vm.expectRevert(ISeiz3Vault.TooEarly.selector);
+        vault.syncHedge();
+
+        _relay();
+        assertTrue(vault.canSync());
+        _sync();
+        assertEq(vault.confirmedShort(), -78_500);
+    }
+
+    /// @dev HyperCore may fill, part-fill or reject each order on its own. Nothing remembers the buy-back once the short
+    ///      takes its place, and nothing has to: the sync aims at the stock, and one more order gets there.
+    function testFuzz_syncHedge_healsWhateverTheTwoOrdersFilled(
+        uint256 sold,
+        uint256 seized,
+        uint256 buyBackFillBps,
+        uint256 shortFillBps
+    ) public {
+        sold = bound(sold, 1, 2000) * DUST; // one fill sells at most maxUnhedged
+        seized = bound(seized, 1, 40_000) * DUST;
+        rival.buy(sold);
+        _liquidateSecond(seized);
+
+        uint64 n = gateway.actionCount();
+        _placeAndFill(n - 1, bound(buyBackFillBps, 0, 10_000));
+        _placeAndFill(n, bound(shortFillBps, 0, 10_000));
+        core.setFillBps(10_000);
+        _nextBlock(5);
+        _post(n);
+
+        int64 target = -_coreUnits(vault.inventory());
+        int64 gap = target - core.szi(hedge);
+        assertGe(gap, -_coreUnits(seized), "never more stock unhedged than this liquidation bought");
+        assertLe(gap, _coreUnits(sold), "never more short left over than this sale freed");
+
+        _sync();
+        if (_pendingDelta() != 0) {
+            assertEq(_pendingDelta(), gap, "asks for exactly what is missing");
+            _relay();
+            _sync();
+        }
+        assertEq(_pendingDelta(), 0, "settled");
+        assertEq(vault.confirmedShort(), core.szi(hedge));
+        assertLe(_abs(target - core.szi(hedge)), risk.get().maxUnhedged);
+        assertEq(vault.pauseFlags(), 0);
+    }
+
+    // ─── margin ───────────────────────────────────────────────────────────
+
+    /// @dev The buy-back may never fill, so the short it is closing needs margin next to the new one.
+    function test_liquidate_needsMarginForTheShortBeingBoughtBack() public {
+        RiskParams.Params memory r = risk.get();
+        uint256 notional = Units.value(79e18, CRASH_PX);
+        uint256 marginFor79 = notional * (10_000 + r.marginBufferBps) / (uint256(r.leverage) * 10_000);
+        core.forceDexBalance(hedge, uint64(marginFor79));
+        _post(gateway.executedNonce());
+        rival.buy(2e18);
+
+        // 38 + 40 NVDA would fit, but HyperCore still shows a short of 40
+        vm.prank(keeper);
+        vm.expectRevert(ISeiz3Vault.LowMargin.selector);
+        vault.liquidate(market, borrower2, SEIZE);
+
+        _liquidateSecond(39e18);
+        core.setDropNext(1); // HyperCore rejects the buy-back
+        _relay();
+        _sync();
+        assertEq(core.szi(hedge), -79_000);
+        assertEq(vault.pauseFlags(), 0, "the account carries both");
+    }
+
     // ─── helpers ──────────────────────────────────────────────────────────
 
     function _liquidateSecond(uint256 seized) internal {
         vm.prank(keeper);
         vault.liquidate(market, borrower2, seized);
+    }
+
+    function _assertCannotSell() internal {
+        (uint256 capacity,,,) = hook.quote();
+        assertEq(capacity, 0, "the hook sends buyers to the curve");
+        vm.prank(address(hook));
+        vm.expectRevert(ISeiz3Vault.HedgePending.selector);
+        vault.onHookFill(DUST, 1e6);
+        vm.expectRevert(ISeiz3Vault.HedgePending.selector);
+        vault.unwindStep();
+    }
+
+    function _placeAndFill(uint64 nonce, uint256 fillBps) internal {
+        core.setFillBps(uint16(fillBps));
+        _place(nonce);
+        core.processBlock();
     }
 
     function _pendingDelta() internal view returns (int64 delta) {
