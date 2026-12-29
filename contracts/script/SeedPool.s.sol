@@ -10,6 +10,7 @@ import {PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
+import {SqrtPriceMath} from "@uniswap/v4-core/src/libraries/SqrtPriceMath.sol";
 import {LiquidityAmounts} from "@uniswap/v4-periphery/src/libraries/LiquidityAmounts.sol";
 
 import {MockNVDAx} from "../src/mocks/MockNVDAx.sol";
@@ -36,7 +37,7 @@ contract SeedPool is Script {
     uint256 constant BPS = 10_000;
     /// @dev What moving a pool back to the oracle may spend, as a part of what is being seeded. An empty pool moves for
     ///      free; this covers dust that someone left in the way.
-    uint256 constant MOVE_BUDGET_BPS = 100;
+    uint256 public constant MOVE_BUDGET_BPS = 100;
 
     struct Config {
         PoolSeeder seeder;
@@ -66,7 +67,7 @@ contract SeedPool is Script {
         (int24 tickLower, int24 tickUpper) = _range(price, c.rangeBps, c.nvdax0, c.key.tickSpacing);
         uint128 liquidity = _liquidity(c, sqrtPriceX96, tickLower, tickUpper, nvdaxAmount);
 
-        _fund(c, c.usdcAmount, nvdaxAmount);
+        _fundLiquidity(c, sqrtPriceX96, tickLower, tickUpper, liquidity);
         // separate salts so the thin and deep positions can be pulled independently
         c.seeder
             .modifyLiquidity(c.key, tickLower, tickUpper, int256(uint256(liquidity)), bytes32(uint256(c.thin ? 0 : 1)));
@@ -139,9 +140,24 @@ contract SeedPool is Script {
         );
     }
 
-    /// @dev Approve exactly what the next call may spend. The script's own checks run before anything is sent, so on
-    ///      chain the allowance is what guards against a price that moved in between: at a price more than about 1% away
-    ///      the liquidity needs more of one token than approved here, and adding it reverts. Never approve more.
+    /// @dev Approve what `liquidity` takes at the price it was worked out for, to the unit. The script's own checks run
+    ///      before anything is sent, so on chain this is what guards against a price that moved in between: at a higher
+    ///      one the liquidity takes more USDC, at a lower one more NVDAx, and adding it reverts (run the script again).
+    ///      Approving all of the seed isn't enough: one token is never used up, and the wider the range, the more is left
+    ///      over and the further the price can move.
+    function _fundLiquidity(Config memory c, uint160 sqrtPriceX96, int24 tickLower, int24 tickUpper, uint128 liquidity)
+        internal
+    {
+        // rounded up, as the PoolManager does
+        uint256 amount0 =
+            SqrtPriceMath.getAmount0Delta(sqrtPriceX96, TickMath.getSqrtPriceAtTick(tickUpper), liquidity, true);
+        uint256 amount1 =
+            SqrtPriceMath.getAmount1Delta(TickMath.getSqrtPriceAtTick(tickLower), sqrtPriceX96, liquidity, true);
+        (uint256 usdcAmount, uint256 nvdaxAmount) = c.nvdax0 ? (amount1, amount0) : (amount0, amount1);
+        _fund(c, usdcAmount, nvdaxAmount);
+    }
+
+    /// @dev Approve exactly what the next call may spend, and mint the NVDAx that is missing. Never approve more.
     function _fund(Config memory c, uint256 usdcAmount, uint256 nvdaxAmount) internal {
         (, address deployer,) = vm.readCallers();
         if (IERC20(c.nvdax).balanceOf(deployer) < nvdaxAmount) MockNVDAx(c.nvdax).mint(deployer, nvdaxAmount);
