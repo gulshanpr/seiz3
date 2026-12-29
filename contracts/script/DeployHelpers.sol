@@ -15,6 +15,17 @@ library DeployHelpers {
     uint24 internal constant THIN_POOL_FEE = 500;
     int24 internal constant THIN_TICK_SPACING = 10;
 
+    uint256 internal constant BASE_SEPOLIA_CHAIN_ID = 84_532;
+    /// @dev Chainlink's CRE forwarders on Base Sepolia (docs.chain.link/cre, forwarder directory). This one,
+    ///      `KeystoneForwarder`, delivers only reports the DON signed.
+    address internal constant BASE_SEPOLIA_FORWARDER = 0xF8344CFd5c43616a4366C34E3EEE75af79a74482;
+    /// @dev `MockKeystoneForwarder`, which `cre workflow simulate --broadcast` writes through. It checks no signature,
+    ///      so anyone can deliver any report through it, with any workflow named in the metadata.
+    address internal constant BASE_SEPOLIA_SIM_FORWARDER = 0x82300bd7c3958625581cc2F77bC6464dcEcDF3e5;
+    /// @dev The forwarder of a receiver that takes no CRE reports: an address nobody can send from. Not address(0),
+    ///      which `ReceiverTemplate` reads as "no sender check" and so opens `onReport` to every caller.
+    address internal constant CRE_OFF = 0x000000000000000000000000000000000000dEaD;
+
     /// @notice Hackathon defaults for xyz:NVDA (szDecimals 3, ~$217, max 20x). `transitBlocks` is unused on Base
     ///         (no bridge to HyperCore).
     function defaultRisk() internal pure returns (RiskParams.Params memory) {
@@ -49,6 +60,21 @@ library DeployHelpers {
     function thinPoolKey(address usdc, address nvdax) internal pure returns (PoolKey memory) {
         (address c0, address c1) = usdc < nvdax ? (usdc, nvdax) : (nvdax, usdc);
         return PoolKey(Currency.wrap(c0), Currency.wrap(c1), THIN_POOL_FEE, THIN_TICK_SPACING, IHooks(address(0)));
+    }
+
+    /// @notice The forwarder RiskParams and HyperCoreGateway trust for CRE reports. A gateway report sets the snapshot
+    ///         the vault prices its shares from, so the default is `CRE_OFF`: no report lands until the owner sets a
+    ///         forwarder. The simulation forwarder is never picked unless asked for by name.
+    /// @param explicitForwarder CRE_FORWARDER: used as given when set
+    /// @param production CRE_PRODUCTION: Chainlink's forwarder on Base Sepolia, which checks the DON's signatures
+    /// @param simulation CRE_SIMULATION: Chainlink's simulation forwarder on Base Sepolia, which checks none; for a local
+    ///        fork only, since on a chain with LP funds anyone could post the vault's share price through it
+    function creForwarder(address explicitForwarder, bool production, bool simulation) internal view returns (address) {
+        if (explicitForwarder != address(0)) return explicitForwarder;
+        if (!production && !simulation) return CRE_OFF;
+        require(!(production && simulation), "CRE_PRODUCTION and CRE_SIMULATION: set one");
+        require(block.chainid == BASE_SEPOLIA_CHAIN_ID, "no Chainlink forwarder known on this chain: set CRE_FORWARDER");
+        return production ? BASE_SEPOLIA_FORWARDER : BASE_SEPOLIA_SIM_FORWARDER;
     }
 
     function deploymentPath(string memory projectRoot, string memory network) internal pure returns (string memory) {

@@ -27,14 +27,13 @@ import {DeployHelpers} from "./DeployHelpers.sol";
 ///         deployments/<NETWORK>.json, including `hyperCoreGateway`, `hedgeAccount` and `relayer`.
 ///         CreateMarkets.s.sol and SeedPool.s.sol then read it.
 ///
+///         CRE is off unless asked for: RiskParams and the gateway trust no forwarder (`DeployHelpers.creForwarder`).
+///         CRE_PRODUCTION=true trusts Chainlink's forwarder on Base Sepolia, CRE_FORWARDER=0x… any other, and
+///         CRE_SIMULATION=true the simulation forwarder, which lets anyone post reports: for a local fork only.
+///
 ///   NETWORK=base-sepolia RELAYER_ADDRESS=0x… HEDGE_ACCOUNT=0x… forge script script/DeployRemote.s.sol \
 ///     --rpc-url base_sepolia --broadcast --slow
 contract DeployRemote is Script {
-    /// @dev Chainlink CRE forwarders on Base Sepolia (docs.chain.link/cre, forwarder directory): the simulation one,
-    ///      which `cre workflow simulate --broadcast` writes through, unless CRE_PRODUCTION=true.
-    address constant BASE_SEPOLIA_SIM_FORWARDER = 0x82300bd7c3958625581cc2F77bC6464dcEcDF3e5;
-    address constant BASE_SEPOLIA_FORWARDER = 0xF8344CFd5c43616a4366C34E3EEE75af79a74482;
-
     struct Config {
         string network;
         address usdc;
@@ -47,6 +46,8 @@ contract DeployRemote is Script {
         uint8 szDecimals;
         uint256 seed;
         address creForwarder;
+        bool creProduction;
+        bool creSimulation;
         address relayer;
         address hedgeAccount;
         uint32 maxStateAge;
@@ -70,7 +71,7 @@ contract DeployRemote is Script {
         Deployed memory d;
 
         address nvdax = c.nvdax != address(0) ? c.nvdax : address(new MockNVDAx(deployer));
-        address forwarder = c.creForwarder != address(0) ? c.creForwarder : _forwarder(deployer);
+        address forwarder = DeployHelpers.creForwarder(c.creForwarder, c.creProduction, c.creSimulation);
         address relayer = c.relayer != address(0) ? c.relayer : deployer;
         d.risk = new RiskParams(deployer, forwarder, DeployHelpers.defaultRisk());
         d.gateway =
@@ -128,13 +129,6 @@ contract DeployRemote is Script {
         require(address(hook) == mined, "hook not at its mined address: is the CREATE2 deployer on this chain?");
     }
 
-    function _forwarder(address fallback_) internal view returns (address) {
-        if (block.chainid == 84_532) {
-            return vm.envOr("CRE_PRODUCTION", false) ? BASE_SEPOLIA_FORWARDER : BASE_SEPOLIA_SIM_FORWARDER;
-        }
-        return fallback_; // anvil: the deployer can post reports itself
-    }
-
     function _config() internal view returns (Config memory c) {
         c.network = vm.envOr("NETWORK", string("base-sepolia"));
         c.usdc = vm.envAddress("USDC_ADDRESS");
@@ -147,6 +141,8 @@ contract DeployRemote is Script {
         c.szDecimals = uint8(vm.envUint("SZ_DECIMALS"));
         c.seed = vm.envOr("SEED_DEPOSIT", uint256(10e6));
         c.creForwarder = vm.envOr("CRE_FORWARDER", address(0));
+        c.creProduction = vm.envOr("CRE_PRODUCTION", false);
+        c.creSimulation = vm.envOr("CRE_SIMULATION", false);
         c.relayer = vm.envOr("RELAYER_ADDRESS", address(0));
         c.hedgeAccount = vm.envOr("HEDGE_ACCOUNT", address(0));
         c.maxStateAge = uint32(vm.envOr("MAX_STATE_AGE", uint256(0)));

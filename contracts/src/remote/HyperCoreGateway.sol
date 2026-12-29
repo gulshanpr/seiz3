@@ -16,6 +16,10 @@ import {ReceiverTemplate} from "../cre/ReceiverTemplate.sol";
 ///         the last snapshot of the hedge account. Two sources post snapshots and the newest one wins:
 ///           - the relayer (`relay`), after every order and on a heartbeat;
 ///           - the Chainlink CRE workflow (`onReport` through the forwarder), an independent DON-signed observation.
+///         A snapshot sets the vault's share price, so the CRE path is only as safe as the forwarder: Chainlink's
+///         `KeystoneForwarder`, which checks the DON's signatures, with the workflow pinned. The simulation forwarder
+///         checks no signature and delivers anyone's report. While CRE is off the forwarder is an address nobody
+///         sends from (`DeployHelpers.CRE_OFF`); with none set (address(0)) every report is refused.
 ///         A snapshot older than `maxStateAge` makes every read revert, like a failed precompile read, so the vault
 ///         fails closed (no liquidations, no share pricing) instead of acting on stale HyperCore state.
 ///
@@ -98,6 +102,7 @@ contract HyperCoreGateway is ReceiverTemplate {
     error ReportFromFuture(uint64 observedAt);
     error BadAck(uint64 executedNonce, uint64 actionCount);
     error UnknownAsset(uint32 index);
+    error ForwarderNotSet();
 
     /// @param forwarder_ the Chainlink forwarder allowed to deliver CRE snapshots (`ReceiverTemplate`)
     constructor(address owner_, address forwarder_, address relayer_, uint32 perpIndex_, uint32 perpDexIndex_)
@@ -158,7 +163,10 @@ contract HyperCoreGateway is ReceiverTemplate {
     }
 
     /// @dev The CRE workflow's snapshot. It can't vouch for orders, so its `executedNonce` is ignored.
+    ///      `ReceiverTemplate` lets every caller through while the forwarder is address(0); here that refuses every
+    ///      report instead, so a forwarder cleared to turn CRE off can't hand the share price to anyone.
     function _processReport(bytes calldata report) internal override {
+        if (this.getForwarderAddress() == address(0)) revert ForwarderNotSet();
         _post(abi.decode(report, (Snapshot)), false);
     }
 
