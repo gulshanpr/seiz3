@@ -40,9 +40,10 @@ uint160 constant SEIZ3_HOOK_FLAGS =
 ///         the hook doesn't fill goes to the curve at a fee set by market hours: wide after the bell, tight while
 ///         the stock market is open.
 /// @dev Fills follow `unwindStep`'s rules: no owner pause, no hedge in flight, the short within `maxUnhedged` of
-///      −inventory, at most `maxUnhedged` per fill. A fill sets the vault's pending hedge, so the next one waits for
-///      `syncHedge`. The hook only sells at its ask when the pool's own price is at or above it, so a buyer never
-///      pays more than the curve's current price. It holds no tokens between swaps.
+///      −inventory, at most `maxUnhedged` per fill. The short must also be within `maxUnhedged` after the fill, so one
+///      that is already over the stock leaves room for less. A fill sets the vault's pending hedge, so the next one
+///      waits for `syncHedge`. The hook only sells at its ask when the pool's own price is at or above it, so a buyer
+///      never pays more than the curve's current price. It holds no tokens between swaps.
 contract Seiz3HookRemote is IHooks, Ownable {
     using PoolIdLibrary for PoolKey;
     using StateLibrary for IPoolManager;
@@ -162,7 +163,7 @@ contract Seiz3HookRemote is IHooks, Ownable {
     }
 
     /// @dev NVDAx the vault can sell at `ask` right now, on the Core size grid. `unwindStep`'s rules, plus the
-    ///      pool's own price and the PoolManager's USDC.
+    ///      hedge as the sale would leave it, the pool's own price and the PoolManager's USDC.
     function _capacity(Seiz3VaultRemote v, RiskParams.Params memory r, uint256 ask) internal view returns (uint256) {
         if (v.pauseFlags() & PAUSE_OWNER != 0) return 0;
         (int64 pending,,,) = v.pendingHedge();
@@ -177,7 +178,9 @@ contract Seiz3HookRemote is IHooks, Ownable {
         (uint160 sqrtPriceX96,,,) = poolManager.getSlot0(poolId);
         if (UnwindLib.usdcPerNvdaxAt(sqrtPriceX96, nvdaxIsCurrency0) < ask) return 0;
 
-        uint256 cap = Math.min(inv, Units.fromCoreSize(r.maxUnhedged, szDecimals));
+        // what is sold adds to a short that is already over the stock (gap > 0): sell only what keeps it in the limit
+        uint64 room = gap > 0 ? r.maxUnhedged - uint64(gap) : r.maxUnhedged;
+        uint256 cap = Math.min(inv, Units.fromCoreSize(room, szDecimals));
         // the hook pays the vault out of the PoolManager's USDC before the buyer settles, so it can't take more
         // than the PoolManager holds
         cap = Math.min(cap, Math.mulDiv(usdc.balanceOf(address(poolManager)), 1e18, ask));
