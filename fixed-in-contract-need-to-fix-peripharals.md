@@ -10,16 +10,6 @@ Came up with audit finding 12 (the hook accepts a fill below the hedge minimum).
 - **To do:** in `SwapCard`, count nothing from the vault when it would be worth less than `MIN_FILL`, and keep `MIN_FILL` back when the purchase would leave less. Hooks deployed before this fix don't have `MIN_FILL()`, so change it together with the redeploy.
 - **Also then:** the demo buyer accepts `BUYER_USDC` from 12 ([`env.ts`](packages/bots/src/env.ts#L49)). At the ask that buys a little less than 12 USDC of stock at the oracle price, so it would go to the curve. Raise the lower bound to 15. The default of 20 is fine.
 
-## A last short under $10 keeps the vault paused
-
-A lead in the audit report ("A last short below $10 can keep the vault paused"), confirmed while checking finding 09, which didn't cause it. This fix belongs in the contracts too, next to finding 12.
-
-- **Problem:** if the last piece of stock sold is worth under $10, HyperCore rejects its buy-back. The vault retries until `maxTries`, then pauses, and takes no liquidations or deposits.
-- **Cause:** with no stock left, [`_isHedged`](contracts/src/remote/Seiz3VaultRemote.sol#L735) accepts only a fully closed short, however small the rest is.
-- **Checked:** in a Foundry test on 2026-12-30, with a mock that rejects orders under $10, 0.04 NVDA of short stayed open and the vault stayed paused. `unpause` alone doesn't help: the next sync pauses it again. [`MockHyperCore`](contracts/test/utils/MockHyperCore.sol#L137) doesn't enforce the minimum, so the normal tests miss this.
-- **To do:** don't let a sale leave a last piece worth under $10, in `unwindStep` as well as in the hook. Make `MockHyperCore` reject orders under $10. Confirm on testnet that HyperCore also rejects a small order that closes a short completely.
-- **Until then:** `unpause`, then liquidate before the next `syncHedge`. That worked in the test, but the keeper may sync first.
-
 ## The keeper's breaker never recovers once it opens
 
 Came up with audit finding 02 (a hook purchase blocks the vault's next liquidation). It is a separate bug and not part of that fix.

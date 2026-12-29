@@ -38,6 +38,7 @@ contract MockHyperCore {
     uint16 public fillBps = 10_000;
     uint256 public dropNext; // drop the next N orders outright
     uint16 public feeBps; // taker fee, bps of fill notional
+    uint256 public minOrderValue; // USDC 6 dec at the mark; an order worth less is rejected
     uint32 public leverage = 3;
 
     // market (raw perp px: 6 − szDecimals decimals)
@@ -81,6 +82,11 @@ contract MockHyperCore {
 
     function setFeeBps(uint16 bps) external {
         feeBps = bps;
+    }
+
+    /// @notice HyperCore rejects orders worth less than $10. Off (0) unless a test sets it.
+    function setMinOrderValue(uint256 usdc6) external {
+        minOrderValue = usdc6;
     }
 
     function forceActivate(address user) external {
@@ -144,6 +150,8 @@ contract MockHyperCore {
         if (o.sz == 0 || o.sz % step != 0 || !validWirePx(o.limitPx)) return 0; // off grid → rejected
         uint64 markWire = markPx * uint64(10 ** (2 + szDecimals));
         if (o.isBuy ? markWire > o.limitPx : markWire < o.limitPx) return 0; // doesn't cross → cancelled
+
+        if (uint256(o.sz / step) * markPx < minOrderValue) return 0; // too small → rejected, reduce-only or not
 
         fill = uint64(uint256(o.sz / step) * fillBps / 10_000);
         int64 s = szi[o.sender];
