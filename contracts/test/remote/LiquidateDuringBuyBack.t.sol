@@ -50,13 +50,15 @@ contract RivalBuyer {
     }
 }
 
-/// @notice Audit finding 02: a dust purchase from the hook puts a buy-back in flight, and the vault used to refuse every
-///         liquidation until that was confirmed, so the buyer could take the position and its bonus on Morpho instead.
-///         A buy-back no longer holds a liquidation back; a bigger short in flight still does (SmallLiquidation.t.sol).
+/// @notice Audit finding 02: a small purchase from the hook puts a buy-back in flight, and the vault used to refuse
+///         every liquidation until that was confirmed, so the buyer could take the position and its bonus on Morpho
+///         instead. A buy-back no longer holds a liquidation back; a bigger short in flight still does
+///         (SmallLiquidation.t.sol).
 /// @dev Each test starts with the vault Idle, 40 NVDA of hedged stock on hand and a second borrower under water.
 contract LiquidateDuringBuyBackTest is RemoteBase {
-    uint256 internal constant DUST = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
+    uint256 internal constant UNIT = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
 
+    uint256 internal smallest; // the least the hook sells at CRASH_PX
     address internal borrower2 = makeAddr("borrower2");
     RivalBuyer internal rival;
 
@@ -66,13 +68,14 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         rival = new RivalBuyer(vault, swapRouter, key);
         usdc.mint(address(rival), 1_000_000e6);
         _takeAndHedge();
+        smallest = _smallestFill(CRASH_PX);
     }
 
     // ─── the attack no longer keeps the vault out ─────────────────────────
 
-    function test_liquidate_rightAfterADustPurchase() public {
-        rival.buy(DUST);
-        assertEq(_pendingDelta(), 1, "a buy-back of one size unit is in flight");
+    function test_liquidate_rightAfterTheSmallestPurchase() public {
+        rival.buy(smallest);
+        assertEq(_pendingDelta(), _coreUnits(smallest), "a buy-back is in flight");
 
         uint256 idle = usdc.balanceOf(address(vault));
         _liquidateSecond(SEIZE);
@@ -80,21 +83,21 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
 
         uint256 earned = Units.value(SEIZE, CRASH_PX) - repaid;
         assertApproxEqAbs(earned, _bonus(SEIZE, CRASH_PX), 2, "the vault earns the whole bonus, not the buyer");
-        assertEq(vault.inventory(), SEIZE - DUST + SEIZE);
+        assertEq(vault.inventory(), SEIZE - smallest + SEIZE);
         assertEq(_pendingDelta(), -40_000, "the hedge in flight is now the short");
     }
 
     /// @dev `syncHedge` is open to anyone, so the buyer can keep the vault from ever being Idle. It liquidates anyway.
     function test_liquidate_whileABuyerAlwaysKeepsABuyBackInFlight() public {
-        rival.buy(DUST);
+        rival.buy(smallest);
         for (uint256 i; i < 10; ++i) {
             assertGt(_pendingDelta(), 0, "a buy-back is in flight");
             if (i % 2 == 1) _relay(); // every other round it is filled already, and only the sync is missing
             _liquidateSecond(1e18);
             _relay();
-            rival.syncAndBuy(DUST);
+            rival.syncAndBuy(smallest);
         }
-        assertEq(vault.inventory(), SEIZE + 10e18 - 11 * DUST);
+        assertEq(vault.inventory(), SEIZE + 10e18 - 11 * smallest);
     }
 
     function test_liquidate_rightAfterAnUnwindStep() public {
@@ -109,20 +112,20 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
     // ─── what still waits ─────────────────────────────────────────────────
 
     function test_liquidate_waitsForABiggerShortInFlight() public {
-        rival.buy(DUST);
+        rival.buy(smallest);
         _liquidateSecond(1e18);
 
         vm.prank(keeper);
         vm.expectRevert(ISeiz3Vault.HedgePending.selector);
-        vault.liquidate(market, borrower2, 1e18 - DUST);
+        vault.liquidate(market, borrower2, 1e18 - UNIT);
 
         _relay();
         _sync();
-        _liquidateSecond(1e18 - DUST);
+        _liquidateSecond(1e18 - UNIT);
     }
 
     function test_sales_waitForABuyBackAndForAShort() public {
-        rival.buy(DUST);
+        rival.buy(smallest);
         _assertCannotSell();
         _liquidateSecond(SEIZE);
         _assertCannotSell();
@@ -179,8 +182,8 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         uint256 buyBackFillBps,
         uint256 shortFillBps
     ) public {
-        sold = bound(sold, 1, 2000) * DUST; // one fill sells at most maxUnhedged
-        seized = bound(seized, _minUnits(CRASH_PX), 40_000) * DUST;
+        sold = bound(sold, smallest / UNIT, 2000) * UNIT; // one fill sells at most maxUnhedged
+        seized = bound(seized, _minUnits(CRASH_PX), 40_000) * UNIT;
         rival.buy(sold);
         _liquidateSecond(seized);
 
@@ -244,7 +247,7 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         assertEq(capacity, 0, "the hook sends buyers to the curve");
         vm.prank(address(hook));
         vm.expectRevert(ISeiz3Vault.HedgePending.selector);
-        vault.onHookFill(DUST, 1e6);
+        vault.onHookFill(UNIT, 1e6);
         vm.expectRevert(ISeiz3Vault.HedgePending.selector);
         vault.unwindStep();
     }

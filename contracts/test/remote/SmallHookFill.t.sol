@@ -7,86 +7,175 @@ import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {Units} from "../../src/libs/Units.sol";
-import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
+import {Seiz3HookRemote} from "../../src/remote/Seiz3HookRemote.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
-/// @notice Audit finding 12 (.solidity-auditor/runs/20261223-030250/full-report.md): the hook sells any amount down to
-///         one Core size unit. HyperCore rejects orders under $10, so the buy-back of such a sale never fills, and while
-///         it is in flight the vault can't unwind. A buyer can also leave so little stock that the last buy-back is
-///         rejected for good, which pauses the vault.
-/// @dev HyperCore's minimum is played by `_settle`; MockHyperCore has none. The pool stays at the price before the crash,
-///      over the hook's ask, so the vault sells whatever the hook lets it.
+/// @notice Audit finding 12 (.solidity-auditor/runs/20261223-030250/full-report.md): the hook sold any amount down to
+///         one Core size unit. HyperCore rejects orders under $10, so the buy-back of such a sale never filled, and
+///         while it was in flight the vault couldn't unwind: a unit after every sync blocked it for good. A buyer could
+///         also leave so little stock that the last buy-back was rejected every time, which pauses the vault.
+///         Now the hook sells at least `MIN_FILL` and leaves nothing or at least that much. The curve serves the rest.
+/// @dev HyperCore's minimum is played by `_settle`; MockHyperCore has none. It is applied to every order. Third-party
+///      docs say an order that closes a position exactly is exempt, but Hyperliquid's own don't.
+///      The pool stays at the price before the crash, over the hook's ask, so the vault sells all the hook lets it.
+///      Sizes come from the setup, the hook and RiskParams, so the tests hold for any price, minimum and limit.
 contract SmallHookFillTest is RemoteBase {
     uint256 internal constant UNIT = 10 ** (18 - SZ_DEC); // one Core size unit in NVDAx
     uint256 internal constant CORE_MINIMUM = 10e6; // USDC, 6 dec: HyperCore rejects an order worth less
 
     address internal buyer = makeAddr("buyer");
-    address internal borrower2 = makeAddr("borrower2");
+    uint256 internal px; // the Core oracle price
+    uint256 internal smallest; // the least the hook sells at that price, NVDAx
 
     function setUp() public override {
         super.setUp();
-        _openBorrower(borrower2, COLLATERAL, 7600);
         usdc.mint(buyer, type(uint128).max);
         vm.prank(buyer);
         usdc.approve(address(swapRouter), type(uint256).max);
-        _setPrice(CRASH_PX);
+        _setPx(CRASH_PX);
     }
 
-    // ─── proof of concept: these pass on the vulnerable hook ──────────────
+    // ─── a small purchase no longer reaches the vault ─────────────────────
 
-    /// @dev One unit: HyperCore rejects the buy-back, and until the vault knows that, it can't sell its own stock.
-    function test_poc_aDustPurchaseQueuesABuyBackHyperCoreRejects() public {
+    /// @dev From one wei to a unit under the minimum, for an exact amount of stock or of USDC.
+    function testFuzz_smallPurchase_goesToTheCurve(uint256 wanted, bool exactIn) public {
         _hold(SEIZE);
-        _buy(UNIT);
-        assertEq(vault.inventory(), SEIZE - UNIT, "the vault sold one unit");
-        assertLt(_orderValue(gateway.actionCount()), CORE_MINIMUM, "and queued an order HyperCore won't take");
+        (, uint256 ask,,) = hook.quote();
+        uint256 most = smallest - UNIT;
+        wanted = exactIn ? bound(wanted, 1, Units.value(most, ask)) : bound(wanted, 1, most);
+        uint64 orders = gateway.actionCount();
 
-        vm.expectRevert(ISeiz3Vault.HedgePending.selector);
+        if (exactIn) _spend(wanted);
+        else _buy(wanted);
+        if (!exactIn) assertEq(nvdax.balanceOf(buyer), wanted, "the buyer gets all of it");
+        assertEq(vault.inventory(), SEIZE, "not from the vault");
+        assertEq(gateway.actionCount(), orders, "no order");
+
+        _poolOverTheAsk();
+        vm.prank(keeper);
         vault.unwindStep();
-
-        int64 short = core.szi(hedge);
-        _settle();
-        assertEq(core.szi(hedge), short, "nothing was bought back");
+        assertLt(vault.inventory(), SEIZE, "and the vault can sell right after it");
     }
 
-    /// @dev A buyer who comes back after every sync keeps the vault from unwinding for as long as it likes.
-    function test_poc_dustPurchasesBlockEveryUnwind() public {
+    /// @dev The attack: a buyer who comes back before every unwind and after every sync. The vault sells on time.
+    function test_smallPurchases_neverHoldAnUnwindBack() public {
         _hold(SEIZE);
-        uint256 end = vm.getBlockTimestamp() + 3 * risk.cooldown();
-        uint256 purchases;
-        while (vm.getBlockTimestamp() < end) {
-            _buy(UNIT);
-            ++purchases;
+        _poolOverTheAsk();
+        for (uint256 i; i < 5; ++i) {
+            _buy(smallest - UNIT);
+            vm.prank(keeper);
+            vault.unwindStep();
+            assertEq(vault.lastUnwindAt(), vm.getBlockTimestamp(), "an unwind every cooldown");
+            _settle();
+            _buy(smallest - UNIT);
+            _wait(risk.cooldown());
+            _poolOverTheAsk();
+        }
+    }
+
+    // ─── what still sells ─────────────────────────────────────────────────
+
+    function test_smallestFill_isBoughtBack() public {
+        _hold(SEIZE);
+        _buy(smallest);
+        assertEq(vault.inventory(), SEIZE - smallest, "sold by the vault");
+        assertGe(_orderValue(gateway.actionCount()), CORE_MINIMUM);
+        _settle();
+        assertEq(core.szi(hedge), -_coreUnits(SEIZE - smallest), "HyperCore took the order");
+    }
+
+    /// @dev Whoever wants to hold the unwind back now has to buy the vault's stock at the ask, which is what an unwind
+    ///      is for. It ends with the stock sold and the short closed.
+    function test_holdingTheUnwindBack_takesTheWholeStock() public {
+        uint256 rounds = 10;
+        _hold(rounds * smallest);
+        for (uint256 i; i < rounds; ++i) {
+            uint256 idle = usdc.balanceOf(address(vault));
+            _buy(smallest);
+            assertGe(usdc.balanceOf(address(vault)) - idle, hook.MIN_FILL(), "paid at least the minimum");
             vm.expectRevert(ISeiz3Vault.HedgePending.selector);
             vault.unwindStep();
             _settle();
         }
-        assertEq(vault.lastUnwindAt(), 0, "three cooldowns and not one unwind");
-        assertEq(vault.inventory(), SEIZE - purchases * UNIT, "for one unit of stock per sync");
+        assertEq(vault.inventory(), 0);
+        assertEq(core.szi(hedge), 0);
+        assertEq(vault.pauseFlags(), 0);
     }
 
-    /// @dev The buyer leaves one unit of stock. Once that is sold, by anyone, the short of one unit can't be closed: the
-    ///      vault retries, pauses, and is out of the next liquidation.
-    function test_poc_aPurchaseLeavesAShortTooSmallToClose() public {
-        uint256 stock = Units.fromCoreSize(risk.get().maxUnhedged, SZ_DEC);
+    // ─── nothing too small is left behind ─────────────────────────────────
+
+    /// @dev The buyer wants all but one unit. The hook keeps enough back for one more fill, which closes the short.
+    function test_purchase_leavesEnoughForOneMoreFill() public {
+        uint256 stock = _fullFill();
         _hold(stock);
         _buy(stock - UNIT);
+        assertEq(nvdax.balanceOf(buyer), stock - UNIT, "the curve serves the rest");
+        assertEq(vault.inventory(), smallest);
         _settle();
-        _buy(UNIT);
+
+        assertEq(_capacity(), smallest);
+        _buy(smallest);
+        _settle();
         assertEq(vault.inventory(), 0);
+        assertEq(core.szi(hedge), 0, "the short is closed");
+        assertEq(vault.pauseFlags(), 0);
+    }
 
-        for (uint256 i; i < risk.get().maxTries; ++i) {
-            _settle();
-        }
-        assertEq(core.szi(hedge), -1, "the short is still open");
-        assertEq(vault.pauseFlags(), vault.PAUSE_HEDGE());
+    /// @dev HyperCore filled so little of the liquidation's short that closing it is too small an order. Selling all of
+    ///      the stock would ask for just that, so the hook keeps a fill back. With no short there is nothing to close.
+    function test_purchase_neverHasTheVaultCloseATinyShort() public {
+        uint256 stock = _fullFill();
+        _hold(stock);
+        _forceShort(1);
+        assertEq(_capacity(), stock - smallest);
+        _buy(stock);
+        assertEq(vault.inventory(), smallest);
+        _settle();
+        assertEq(vault.pauseFlags(), 0);
 
-        vm.prank(keeper);
-        vm.expectRevert(ISeiz3Vault.VaultPaused.selector);
-        vault.liquidate(market, borrower2, SEIZE);
+        _forceShort(0);
+        assertEq(_capacity(), smallest, "all that is left");
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
+
+    function _setPx(uint256 px_) internal {
+        _setPrice(px_);
+        px = px_;
+        smallest = _smallestFill(px_);
+    }
+
+    /// @dev The most the vault sells in one go, NVDAx.
+    function _fullFill() internal view returns (uint256) {
+        return Units.fromCoreSize(risk.get().maxUnhedged, SZ_DEC);
+    }
+
+    /// @dev HyperCore's short, in Core size units, and a snapshot that shows it.
+    function _forceShort(uint256 units) internal {
+        core.forcePosition(hedge, -int64(uint64(units)), uint64(units) * _raw(px));
+        _post(gateway.executedNonce());
+    }
+
+    /// @dev Just over the hook's ask, where the bots keep the pool: the hook sells there, and so does an unwind.
+    function _poolOverTheAsk() internal {
+        (, uint256 ask,,) = hook.quote();
+        _setFills(false); // so that moving the pool doesn't buy from the vault itself
+        _alignPool(ask * 10_005 / 10_000);
+        _setFills(true);
+        _addLiquidity(_poolDepth(), 1000, bytes32(vm.getBlockTimestamp())); // the first range may end above this price
+    }
+
+    function _setFills(bool enabled) internal {
+        Seiz3HookRemote.Settings memory s = hook.settings();
+        s.fillsEnabled = enabled;
+        vm.prank(owner);
+        hook.setSettings(s);
+    }
+
+    /// @dev What the hook offers a buyer right now.
+    function _capacity() internal view returns (uint256 capacity) {
+        (capacity,,,) = hook.quote();
+    }
 
     /// @dev The vault Idle, with `stock` NVDAx and a short of the same size.
     function _hold(uint256 stock) internal {
@@ -103,21 +192,29 @@ contract SmallHookFillTest is RemoteBase {
         _sync();
     }
 
-    /// @dev What a gateway order is worth in USDC (6 dec), at its limit price.
+    /// @dev What a gateway order is worth in USDC (6 dec) at the oracle price. A buy's limit price is higher.
     function _orderValue(uint64 nonce) internal view returns (uint256) {
-        HyperCoreGateway.Order memory o = gateway.orders(nonce);
-        return uint256(o.sz) * o.limitPx / 1e10; // both have 8 decimals
+        return uint256(gateway.orders(nonce).sz) * px / 1e8;
     }
 
     /// @dev Buy exactly `nvdaxOut` on the vault's pool. What the hook doesn't sell comes from the curve.
     function _buy(uint256 nvdaxOut) internal {
+        _swap(int256(nvdaxOut));
+    }
+
+    /// @dev Buy for exactly `usdcIn`.
+    function _spend(uint256 usdcIn) internal {
+        _swap(-int256(usdcIn));
+    }
+
+    function _swap(int256 amountSpecified) internal {
         bool zeroForOne = !nvdax0;
         vm.prank(buyer);
         swapRouter.swap(
             key,
             IPoolManager.SwapParams({
                 zeroForOne: zeroForOne,
-                amountSpecified: int256(nvdaxOut),
+                amountSpecified: amountSpecified,
                 sqrtPriceLimitX96: zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1
             }),
             PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),

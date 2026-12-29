@@ -383,6 +383,11 @@ abstract contract RemoteBase is Test {
         return _minUnits(px) * 10 ** (18 - SZ_DEC);
     }
 
+    /// @dev The least NVDAx the hook sells at `px`: whole Core size units worth at least `MIN_FILL`.
+    function _smallestFill(uint256 px) internal view returns (uint256) {
+        return Math.ceilDiv(hook.MIN_FILL() * 10 ** SZ_DEC, px) * 10 ** (18 - SZ_DEC);
+    }
+
     /// @dev What a liquidation of `seized` at `px` earns: Morpho asks for value / LIF, and
     ///      LIF = 1 / (1 - cursor * (1 - LLTV)), under its maximum at this LLTV.
     function _bonus(uint256 seized, uint256 px) internal pure returns (uint256) {

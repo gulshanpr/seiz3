@@ -151,7 +151,7 @@ contract HookFillDriftTest is RemoteBase {
     // ─── any limit, any size, any hedge ───────────────────────────────────
 
     /// @dev Whatever the limit, the short and the purchase: the swap goes through in full, the vault sells exactly what
-    ///      there is room for, and the hook offers exactly what the vault accepts.
+    ///      there is room for, and the hook offers exactly what the vault accepts, less what is too small to buy back.
     function testFuzz_hookFill_staysInTheLimit(uint256 limit_, int256 overShort, uint256 wanted) public {
         int64 stock = _coreUnits(SEIZE);
         _setLimit(int64(uint64(bound(limit_, 1, 2 * uint64(stock)))));
@@ -162,11 +162,12 @@ contract HookFillDriftTest is RemoteBase {
         if (before > 0) room = limit - before;
         if (before > limit || before < -limit) room = 0;
         int64 most = _min(room, stock);
-        assertEq(_capacity(), _nvdax(most), "all there is room for, and no more");
+        int64 offered = _hedgeable(most, stock, stock + before);
+        assertEq(_capacity(), _nvdax(offered), "all there is room for, and no more");
 
         uint256 clean = vm.snapshotState();
         wanted = bound(wanted, 1, 3 * _nvdax(_min(limit, stock)));
-        int64 sold = _min(_coreUnits(wanted), most);
+        int64 sold = _hedgeable(_min(_coreUnits(wanted), offered), stock, stock + before);
         _buy(wanted);
         assertEq(nvdax.balanceOf(buyer), wanted, "the buyer gets all of it");
         assertEq(vault.inventory(), SEIZE - _nvdax(sold));
@@ -183,9 +184,11 @@ contract HookFillDriftTest is RemoteBase {
     function testFuzz_hookFill_leftoversNeverAddUp(uint256 limit_, uint256[8] memory wanted, uint256[8] memory fillBps)
         public
     {
-        _setLimit(int64(uint64(bound(limit_, 1, uint64(_coreUnits(SEIZE)) / 4)))); // 8 purchases can empty the vault
+        uint256 smallest = _smallestFill(CRASH_PX) / unit;
+        // 8 purchases can empty the vault
+        _setLimit(int64(uint64(bound(limit_, smallest, uint64(_coreUnits(SEIZE)) / 4))));
         for (uint256 i; i < wanted.length; ++i) {
-            _buy(bound(wanted[i], unit, unit + 3 * fullFill / 2));
+            _buy(bound(wanted[i], smallest * unit, smallest * unit + 3 * fullFill / 2));
             assertLe(_overShort(), limit);
             (int64 delta,) = _pending();
             assertLe(delta, limit, "no buy-back is larger than one fill");
@@ -231,6 +234,15 @@ contract HookFillDriftTest is RemoteBase {
         vm.prank(address(hook));
         vm.expectRevert(why);
         vault.onHookFill(sold, Units.value(sold, CRASH_PX));
+    }
+
+    /// @dev What the hook sells of `units` it has room for. HyperCore takes no order under its minimum, so neither the
+    ///      sale nor what is left to buy back after it may be that small (finding 12, SmallHookFill.t.sol).
+    function _hedgeable(int64 units, int64 stock, int64 short) internal view returns (int64) {
+        int64 smallest = _coreUnits(_smallestFill(CRASH_PX));
+        int64 last = units == stock ? short : stock - units;
+        if (last != 0 && last < smallest) units = stock - smallest;
+        return units < smallest ? int64(0) : units;
     }
 
     function _setLimit(int64 units) internal {

@@ -149,7 +149,8 @@ contract SaleGainCaptureTest is RemoteBase {
         vm.prank(owner);
         hook.setSettings(h);
         (, uint256 ask,,) = hook.quote();
-        size = bound(size, 1, CHUNK / 1e15) * 1e15; // whole Core units: all of it comes from the vault
+        // whole Core units: all of it comes from the vault
+        size = bound(size, _smallestFill(CRASH_PX) / 1e15, CHUNK / 1e15) * 1e15;
         uint256 assets = vault.totalAssets();
         uint256 locked = vault.lockedGain();
 
@@ -215,16 +216,18 @@ contract SaleGainCaptureTest is RemoteBase {
         assertApproxEqAbs(_worth(lp) - lpBefore, discount + 20 * PREMIUM, 40);
     }
 
-    /// Anyone can buy a unit of stock. It must not keep what is already vesting from the LPs.
-    function test_dustPurchase_doesNotHoldTheGainsBack() public {
+    /// Anyone can buy a little stock. It must not keep what is already vesting from the LPs.
+    function test_smallPurchase_doesNotHoldTheGainsBack() public {
         uint256 end = vm.getBlockTimestamp() + vault.GAIN_VESTING(); // at the latest
         _wait(vault.GAIN_VESTING() / 2);
         uint256 locked = vault.lockedGain();
-        attacker.run(0.001e18, 1e6);
-        assertGt(vault.lockedGain(), locked);
+        attacker.run(_smallestFill(CRASH_PX), 1e6);
+        uint256 premium = vault.lockedGain() - locked;
+        assertGt(premium, 0);
 
         _wait(end - vm.getBlockTimestamp());
-        assertLt(vault.lockedGain(), 0.02e6, "about a cent, for a second or two");
+        uint256 perSecond = locked * 2 / vault.GAIN_VESTING();
+        assertLe(vault.lockedGain(), premium + 2 * perSecond, "no more than it paid in, give or take a second or two");
     }
 
     // ─── a loss is paid for first, and only then felt ─────────────────────

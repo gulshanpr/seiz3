@@ -4,6 +4,7 @@ pragma solidity ^0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {SignedMath} from "@openzeppelin/contracts/utils/math/SignedMath.sol";
 
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
@@ -41,7 +42,8 @@ uint160 constant SEIZ3_HOOK_FLAGS =
 ///         the stock market is open.
 /// @dev Fills follow `unwindStep`'s rules: no owner pause, no hedge in flight, the short within `maxUnhedged` of
 ///      −inventory, at most `maxUnhedged` per fill. The short must also be within `maxUnhedged` after the fill, so one
-///      that is already over the stock leaves room for less. A fill sets the vault's pending hedge, so the next one
+///      that is already over the stock leaves room for less. No fill is worth less than `MIN_FILL`, or leaves the vault
+///      a rest that is: HyperCore would reject the buy-back. A fill sets the vault's pending hedge, so the next one
 ///      waits for `syncHedge`. The hook only sells at its ask when the pool's own price is at or above it, so a buyer
 ///      never pays more than the curve's current price. It holds no tokens between swaps.
 contract Seiz3HookRemote is IHooks, Ownable {
@@ -51,6 +53,11 @@ contract Seiz3HookRemote is IHooks, Ownable {
 
     uint256 internal constant BPS = 10_000;
     uint8 internal constant PAUSE_OWNER = 4; // Seiz3VaultRemote.PAUSE_OWNER
+
+    /// @notice The smallest fill, USDC 6 dec at the Core oracle price; a smaller purchase goes to the curve. HyperCore
+    ///         rejects orders under $10, so its buy-back would never fill, and would hold up `unwindStep` all the same.
+    ///         The vault's `MIN_LIQUIDATION` is the same amount for the same reason.
+    uint256 public constant MIN_FILL = 12e6;
 
     uint160 public constant FLAGS = SEIZ3_HOOK_FLAGS;
 
@@ -142,7 +149,7 @@ contract Seiz3HookRemote is IHooks, Ownable {
 
     /// @notice What a buyer would get from the vault right now.
     /// @return capacity NVDAx (18 dec) the hook would sell in one fill; 0 when fills are blocked or the pool
-    ///                  trades below the ask
+    ///                  trades below the ask. A buyer who asks for less than `MIN_FILL` gets none of it
     /// @return ask      USDC (6 dec) per whole NVDAx the hook sells at: Core oracle × (1 + spread)
     /// @return fee      LP fee (pips) a non-vault curve swap pays now
     /// @return open     the stock market flag the spread and fee were picked from
@@ -184,7 +191,22 @@ contract Seiz3HookRemote is IHooks, Ownable {
         // the hook pays the vault out of the PoolManager's USDC before the buyer settles, so it can't take more
         // than the PoolManager holds
         cap = Math.min(cap, Math.mulDiv(usdc.balanceOf(address(poolManager)), 1e18, ask));
-        return _toCoreGrid(cap, szDecimals);
+        return _hedgeable(cap);
+    }
+
+    /// @dev The most of `wanted` NVDAx (at most the stock) the vault can sell with buy-backs that HyperCore takes, in
+    ///      whole Core size units. The sale has to be worth `MIN_FILL`. So does what is left to buy back after it: the
+    ///      last buy-back closes the whole short, and `syncHedge` pauses the vault if HyperCore keeps rejecting it.
+    function _hedgeable(uint256 wanted) internal view returns (uint256) {
+        uint8 dec = szDecimals;
+        uint256 smallest = Math.ceilDiv(MIN_FILL * 10 ** dec, Units.pxToUsdc(_oraclePx(), dec)); // Core size units
+        uint256 stock = Units.toCoreSize(vault.inventory(), dec);
+        uint256 sold = Units.toCoreSize(wanted, dec);
+        // selling part of the stock leaves the rest for later; selling all of it closes the short now, however small
+        uint256 last = stock - sold;
+        if (last == 0) last = SignedMath.abs(gateway.position(address(vault), perpIndex).szi);
+        if (last != 0 && last < smallest) sold = Math.saturatingSub(stock, smallest);
+        return sold < smallest ? 0 : Units.fromCoreSize(uint64(sold), dec);
     }
 
     // ═══ hooks ═════════════════════════════════════════════════════════════
@@ -223,8 +245,8 @@ contract Seiz3HookRemote is IHooks, Ownable {
         return (IHooks.beforeSwap.selector, delta, fee | LPFeeLibrary.OVERRIDE_FEE_FLAG);
     }
 
-    /// @dev Sell up to `capacity` NVDAx at `ask` for the specified side of the swap; zero delta if that rounds to
-    ///      nothing. Whatever isn't filled here goes to the curve.
+    /// @dev Sell up to `capacity` NVDAx at `ask` for the specified side of the swap; zero delta if that is less than
+    ///      `MIN_FILL`. Whatever isn't filled here goes to the curve.
     function _fill(address sender, int256 amountSpecified, uint256 capacity, uint256 ask, bool open)
         internal
         returns (BeforeSwapDelta)
@@ -233,7 +255,7 @@ contract Seiz3HookRemote is IHooks, Ownable {
         uint256 nvdaxOut = exactIn
             ? Math.mulDiv(uint256(-amountSpecified), 1e18, ask)  // USDC in → NVDAx at the ask, rounded down
             : uint256(amountSpecified);
-        nvdaxOut = _toCoreGrid(Math.min(nvdaxOut, capacity), szDecimals); // whole Core units: the buy-back is exact
+        nvdaxOut = _hedgeable(Math.min(nvdaxOut, capacity)); // whole Core units: the buy-back is exact
         if (nvdaxOut == 0) return BeforeSwapDeltaLibrary.ZERO_DELTA;
         uint256 usdcIn = Math.mulDiv(nvdaxOut, ask, 1e18, Math.Rounding.Ceil); // ≤ the exact-in amount by construction
 
@@ -327,10 +349,5 @@ contract Seiz3HookRemote is IHooks, Ownable {
     function _oraclePx() internal view returns (uint64 px) {
         px = gateway.oraclePx(perpIndex);
         if (px == 0) revert HyperCoreGateway.UnknownAsset(perpIndex);
-    }
-
-    /// @dev Round NVDAx (18 dec) down to whole Core size units.
-    function _toCoreGrid(uint256 nvdaxAmount, uint8 dec) internal pure returns (uint256) {
-        return Units.fromCoreSize(Units.toCoreSize(nvdaxAmount, dec), dec);
     }
 }
