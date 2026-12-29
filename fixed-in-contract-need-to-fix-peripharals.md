@@ -64,3 +64,32 @@ Came up with audit finding 10 (the gateway settles an order against an old posit
 - **Checked:** in Foundry tests on 2026-12-30, with the relayer's clock one second behind, a liquidation of 40 NVDA ended with a short of 80, whether the report landed before or after the sync. With equal clocks it stayed at 40.
 - **To do:** in `_post`, ignore a CRE report unless its time is at least a few seconds after the last acknowledgement (`executedAt`). A trial with 10 seconds stopped both cases, and the other contract tests still passed. The margin has to be larger than the clocks can differ, so measure that first. Letting only the relayer's snapshots settle orders is not enough: it misses the report that lands after the sync. Check that the margin also covers the audit's lead "A DON snapshot can mix one node's time with another node's position". Start with a failing test for both cases.
 - **Until then:** keep CRE off for the gateway (`scripts/base-stack.sh sepolia cre-forwarder off`).
+
+## Seeding a pool stops the pool bot until it is restarted
+
+Came up with audit finding 11 (the seed script trusts an existing pool price). That fix didn't cause it: the old script does the same.
+
+- **Problem:** if `scripts/base-stack.sh <net> seed deep|thin` runs while the bots are running, the pool bot can't move the pool any more. Once the pool is more than 1.5% off HyperCore's oracle, the vault can't unwind either (`OracleBand`). The bots log an error every round but don't recover by themselves.
+- **Cause:** both use the deployer's account and the same `PoolSeeder`. The bot approves it without limit once and [remembers that](packages/bots/src/evmBots.ts#L51). [`SeedPool`](contracts/script/SeedPool.s.sol#L161) then replaces the approval with exactly what the seed takes, on purpose, and the seed uses all of it up. The bot never checks again. Its error also [ends the round](packages/bots/src/index.ts#L45), so the demo buyer and the utilization bot, which come after it, don't run.
+- **Checked:** in a Foundry test on 2026-12-30: unlimited approval, a top-up of the seed, then `swapToPrice` as the bot calls it. It reverts with `ERC20InsufficientAllowance` in both directions, on both pools, with the old script and the new one.
+- **To do:** in `rebalancePool` and `approveOnce`, read the allowance every time instead of remembering it, and approve again when it is too low. Don't loosen the approvals in `SeedPool`: they are what protects the seed. For the same reason the bot must not renew its unlimited approval halfway through a seeding: until pools are seeded in one transaction (next entry), let `seed` refuse to run while the bots do.
+- **Until then:** stop the bots before seeding a pool and start them again afterwards.
+
+## A stranger can hold up the seeding of a new pool
+
+Came up with audit finding 11 too. No funds at risk: the seed goes in at the oracle price or not at all. It matters when new pools are seeded, for example after a redeploy.
+
+- **Problem:** two ways to block it, both cheap on a testnet. A stranger can move the empty pool between the script's transactions, which costs only gas, and the last one reverts. Or they can leave liquidity at a wrong price, and the script stops with `PoolOffOracle` when moving through it takes more than 1% of the seed ([`MOVE_BUDGET_BPS`](contracts/script/SeedPool.s.sol#L40)).
+- **Cause:** the script moves the pool and adds the liquidity in separate transactions, and its budget is fixed.
+- **Checked:** both are in `SeedPoolPrice.t.sol`. The budget protects less than it seems to: in a fuzz test on 2026-12-30, moving the pool to the oracle through a stranger's liquidity left the operator better off every time, because each trade on the way is at a better price than the oracle's.
+- **To do:** give [`PoolSeeder`](contracts/src/mocks/PoolSeeder.sol#L54) one owner-only function that moves the pool to a given price and adds the liquidity in the same transaction, with a maximum for each token, and let the script use it. Let the operator raise the budget for one run with an environment variable. This needs a new `PoolSeeder`, so do it together with the redeploy.
+- **Until then:** run the script again when the last transaction fails. For `PoolOffOracle`, raise `MOVE_BUDGET_BPS` for that run.
+
+## The seed script doesn't read the vault's oracle band
+
+Came up with audit finding 11 too. Minor: nothing is wrong while the vault keeps the default band of 1.5%.
+
+- **Problem:** if the owner tightens the band with `setParams`, the script still leaves a pool alone that is up to 1.5% off. The vault then can't unwind into it until the pool bot has moved it.
+- **Cause:** the script takes the band from [`DeployHelpers.defaultRisk()`](contracts/script/SeedPool.s.sol#L116), not from the deployed `RiskParams`.
+- **Checked:** in a Foundry test on 2026-12-30, with the vault's band at 0.5%, a pool 1% off was seeded where it was.
+- **To do:** read `params().oracleBandBps` from the `riskParams` address in the deployment file.
