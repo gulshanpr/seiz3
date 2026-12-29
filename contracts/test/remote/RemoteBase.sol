@@ -192,7 +192,7 @@ abstract contract RemoteBase is Test {
         _deposit(lp, LP_DEPOSIT);
         _post(0);
         vm.prank(owner);
-        vault.activateCore(0);
+        vault.activateCore(CORE_MARGIN);
     }
 
     // ─── the relayer ──────────────────────────────────────────────────────

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
 /// @notice Audit finding 15 (.solidity-auditor/runs/20261223-030250/full-report.md): activation used to add the
 ///         operator's margin to the share price, so a deposit just before it and a redemption just after took a part.
 ///         Finding 4's fix books what the gateway shows at activation as the operator's. But the gateway shows the
-///         hedge account as it was up to `maxStateAge` ago: margin sent after that snapshot isn't in it, and comes in
-///         with the next one as if the hedge had earned it.
+///         hedge account as it was up to `maxStateAge` ago: margin sent after that snapshot wasn't in it, and came in
+///         with the next one as if the hedge had earned it. In the first test here, before this fix, the attacker left
+///         with half of it, paid with the other LP's USDC. Now the operator says what the account holds, and activation
+///         waits until the gateway shows it.
 /// @dev Each test starts just before activation, with one LP in the vault.
 contract ActivationSharePriceTest is RemoteBase {
     address internal attacker = makeAddr("attacker");
@@ -26,31 +29,34 @@ contract ActivationSharePriceTest is RemoteBase {
         _deposit(lp, LP_DEPOSIT);
     }
 
-    // ─── proof of concept: these pass on the vulnerable contract ──────────
+    // ─── margin the gateway doesn't show yet ──────────────────────────────
 
-    /// @dev HyperCore has known the hedge account for long, so `coreUserExists` is true. The operator funds it and
-    ///      activates before the relayer's next heartbeat.
-    function test_poc_aDepositorTakesTheMarginThatActivationMissed() public {
+    /// HyperCore has known the hedge account for long, so `coreUserExists` is true. The operator funds it and activates
+    /// before the relayer's next heartbeat.
+    function test_activateCore_waitsForTheMarginToShow() public {
         core.forceDexBalance(hedge, 0);
         _post(0);
         core.forceDexBalance(hedge, CORE_MARGIN);
-        vm.prank(owner);
-        vault.activateCore(0);
-        assertEq(vault.coreMargin(), 0, "the margin is on HyperCore, but nobody booked it");
+        vm.startPrank(owner);
+        vm.expectRevert(ISeiz3Vault.LowMargin.selector);
+        vault.activateCore(CORE_MARGIN);
+        vm.stopPrank();
+        assertFalse(vault.coreFunded());
 
         _deposit(attacker, LP_DEPOSIT);
         _post(0);
-        assertEq(vault.hedgeGain(), CORE_MARGIN, "all of it counts as earned by a hedge that never traded");
+        vm.prank(owner);
+        vault.activateCore(CORE_MARGIN); // the same call, one heartbeat later
+        assertEq(vault.coreMargin(), CORE_MARGIN, "all of it is the operator's");
+        assertEq(vault.hedgeGain(), 0, "a hedge that never traded has earned nothing");
 
-        assertApproxEqAbs(_leave(attacker), LP_DEPOSIT + CORE_MARGIN / 2, 1, "the attacker leaves with half the margin");
-        assertApproxEqAbs(
-            vault.maxWithdraw(lp), LP_DEPOSIT - CORE_MARGIN / 2, 1, "paid with the USDC of the LP who stayed"
-        );
+        assertLe(_leave(attacker), LP_DEPOSIT);
+        assertApproxEqAbs(vault.maxWithdraw(lp), LP_DEPOSIT, 1);
     }
 
     // ─── the attack in the report ─────────────────────────────────────────
 
-    /// @dev Closed by finding 4's fix: with the margin in the snapshot, activation books all of it as the operator's.
+    /// Closed by finding 4's fix: with the margin in the snapshot, activation books all of it as the operator's.
     function testFuzz_depositBeforeActivation_getsNoneOfTheMargin(uint256 deposit, uint64 margin) public {
         deposit = bound(deposit, 1e6, 1000 * LP_DEPOSIT);
         margin = uint64(bound(margin, 1, 1000 * CORE_MARGIN));
@@ -59,7 +65,7 @@ contract ActivationSharePriceTest is RemoteBase {
 
         _deposit(attacker, deposit);
         vm.prank(owner);
-        vault.activateCore(0);
+        vault.activateCore(margin);
         assertLe(_leave(attacker), deposit, "the attacker takes some of the margin");
         assertApproxEqAbs(vault.maxWithdraw(lp), LP_DEPOSIT, 1, "the LP can't leave with its whole deposit");
     }
