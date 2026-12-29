@@ -25,6 +25,7 @@ import {RiskParams} from "../RiskParams.sol";
 import {HedgeLib} from "../libs/HedgeLib.sol";
 import {UnwindLib} from "../libs/UnwindLib.sol";
 import {Units} from "../libs/Units.sol";
+import {VestingLib} from "../libs/VestingLib.sol";
 import {HyperCoreGateway} from "./HyperCoreGateway.sol";
 
 /// @title Seiz3VaultRemote
@@ -49,6 +50,7 @@ contract Seiz3VaultRemote is
 {
     using SafeERC20 for IERC20;
     using MarketParamsLib for MarketParams;
+    using VestingLib for VestingLib.Schedule;
 
     // ─── pause flags ──────────────────────────────────────────────────────
     uint8 public constant PAUSE_HEDGE = 1; // hedge not confirmed after maxTries; cleared by a matching sync
@@ -56,6 +58,10 @@ contract Seiz3VaultRemote is
     uint8 public constant PAUSE_OWNER = 4; // emergency stop; only `unpause` clears it
 
     uint256 internal constant BPS = 10_000;
+
+    /// @notice How long a liquidation discount takes to reach the share price. Long enough to unwind the largest
+    ///         default liquidation first (50,000 USDC, 2 NVDA every 5 minutes after hours: about 10 hours).
+    uint256 public constant DISCOUNT_VESTING = 1 days;
 
     // ─── immutable wiring ─────────────────────────────────────────────────
     IERC20 public immutable usdc; // 6 dec
@@ -89,6 +95,7 @@ contract Seiz3VaultRemote is
     // ─── LP state ─────────────────────────────────────────────────────────
     uint256 public queuedShares; // shares waiting in the withdrawal queue (held by the vault itself)
     mapping(address => uint256) public queued;
+    VestingLib.Schedule internal _discounts; // liquidation discounts not yet in the share price
 
     // ─── callback guards (transient storage) ──────────────────────────────
     bool transient inLiquidation;
@@ -151,12 +158,21 @@ contract Seiz3VaultRemote is
 
     // ═══ LP accounting ═════════════════════════════════════════════════════
 
-    /// @notice idle USDC + Core USDC (xyz account value incl. uPnL, plus Core spot) + inventory × Core oraclePx.
+    /// @notice idle USDC + Core USDC (xyz account value incl. uPnL, plus Core spot) + inventory × Core oraclePx, less
+    ///         the liquidation discounts still vesting (`lockedDiscount`).
     ///         Reverts if the gateway's snapshot is stale, so share math fails closed.
     function totalAssets() public view override returns (uint256 assets) {
         assets = usdc.balanceOf(address(this)) + coreUsdc();
         uint256 inv = inventory;
         if (inv != 0) assets += Units.value(inv, _corePxUsdc(_oraclePx()));
+        assets = Math.saturatingSub(assets, lockedDiscount());
+    }
+
+    /// @notice Liquidation discounts the vault has earned but doesn't count in `totalAssets` yet. They vest over
+    ///         `DISCOUNT_VESTING`: counted at once, a caller could deposit, liquidate and redeem in one transaction and
+    ///         leave with the discount. An LP who exits early leaves its part of this to the LPs who stay.
+    function lockedDiscount() public view returns (uint256) {
+        return _discounts.locked();
     }
 
     /// @notice USDC the hedge account holds on HyperCore: account value on the xyz DEX (already includes the short's
@@ -265,6 +281,11 @@ contract Seiz3VaultRemote is
         uint256 seizedValue = Units.value(seized, _corePxUsdc(corePx));
         if (repaidAssets * BPS > seizedValue * (BPS - r.minDiscountBps)) revert DiscountTooLow();
         if (usdc.balanceOf(address(this)) < repaidAssets + r.withdrawReserve) revert ExceedsIdle();
+
+        // the stock enters the share price at cost; what it is worth on top of that vests
+        uint256 discount = seizedValue - repaidAssets; // the floor above keeps repaid ≤ seized value
+        (uint256 locked, uint256 until) = _discounts.add(discount, DISCOUNT_VESTING);
+        emit DiscountLocked(discount, locked, until);
 
         hedgeId = id;
         _sendHedge(-int64(Units.toCoreSize(seized, szDecimals)), corePx, 1, r);

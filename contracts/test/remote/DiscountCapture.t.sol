@@ -5,7 +5,6 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IMorpho, MarketParams} from "@morpho-blue/interfaces/IMorpho.sol";
 import {IMorphoFlashLoanCallback} from "@morpho-blue/interfaces/IMorphoCallbacks.sol";
 
-import {Units} from "../../src/libs/Units.sol";
 import {Seiz3VaultRemote} from "../../src/remote/Seiz3VaultRemote.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
@@ -37,10 +36,16 @@ contract FlashLoanLiquidator is IMorphoFlashLoanCallback {
     }
 }
 
-/// @notice Audit finding 3 (.solidity-auditor/runs/20261223-030250/full-report.md): `liquidate` puts the whole
-///         liquidation discount into the share price at once, so whoever holds shares for that one moment takes a part
-///         of it from the LPs whose USDC paid for the stock.
+/// @notice Audit finding 3 (.solidity-auditor/runs/20261223-030250/full-report.md): `liquidate` used to put the whole
+///         liquidation discount into the share price at once, so whoever held shares for that one moment took a part of
+///         it from the LPs whose USDC paid for the stock: about 480 of 539 USDC in the first two cases here. The
+///         discount now vests over `DISCOUNT_VESTING`.
 contract DiscountCaptureTest is RemoteBase {
+    /// @dev Morpho's 7.4% bonus on SEIZE at CRASH_PX: 7,817.20 USDC of stock for 7,277.813201.
+    uint256 internal constant DISCOUNT = 539.386799e6;
+    /// @dev For the wei a deposit and a redemption round away; without it the attacker can't repay its flash loan.
+    uint256 internal constant PURSE = 1e6;
+
     address internal whale = makeAddr("whale");
 
     function setUp() public override {
@@ -48,33 +53,40 @@ contract DiscountCaptureTest is RemoteBase {
         _setPrice(CRASH_PX); // the borrower can be liquidated
     }
 
-    function test_flashLoan_takesTheDiscountInOneTransaction() public {
+    function test_flashLoan_takesNothing() public {
         FlashLoanLiquidator attacker = new FlashLoanLiquidator(morpho, vault);
+        usdc.mint(address(attacker), PURSE);
         uint256 loan = usdc.balanceOf(address(morpho)); // everything the lenders have there
         uint256 lpBefore = _worth(lp);
-        uint256 idleBefore = usdc.balanceOf(address(vault));
 
         attacker.run(market, borrower, SEIZE, loan);
 
-        uint256 taken = usdc.balanceOf(address(attacker)); // it started with nothing and has repaid the loan
-        uint256 repaid = idleBefore - usdc.balanceOf(address(vault)) - taken;
-        uint256 discount = Units.value(SEIZE, CRASH_PX) - repaid;
-        assertGt(discount, 539e6, "the vault bought 7,817 USDC of stock for 7,278");
-        assertGt(taken, discount * 89 / 100, "89% of the discount goes to a caller who put in nothing");
-        assertLt(_worth(lp) - lpBefore, discount * 11 / 100, "the LP who paid for the stock keeps the rest");
+        assertEq(vault.inventory(), SEIZE, "the liquidation itself went through");
+        assertLe(usdc.balanceOf(address(attacker)), PURSE, "the caller gets none of the discount");
+        assertGe(_worth(lp), lpBefore, "and takes nothing else from the LP");
+        assertEq(vault.lockedDiscount(), DISCOUNT, "all of it is still in the vault");
+
+        _wait(vault.DISCOUNT_VESTING());
+        assertApproxEqAbs(_worth(lp) - lpBefore, DISCOUNT, 1, "and goes to the LP who paid for the stock");
     }
 
     /// The same without a flash loan or a call to `liquidate`: a deposit just before the keeper's transaction and a
-    /// redemption just after it. Closing `liquidate` to the public would not stop this.
-    function test_sandwich_takesTheDiscountFromTheKeepersLiquidation() public {
+    /// redemption just after it. Closing `liquidate` to the public, or locking shares for a block, would not stop this.
+    function test_sandwich_earnsOnlyTheSecondsItStays() public {
         uint256 capital = 1_000_000e6;
         uint256 shares = _deposit(whale, capital);
         _liquidate(SEIZE);
-        _nextBlock(2);
+        _wait(2);
         vm.prank(whale);
         uint256 out = vault.redeem(shares, whale, whale);
 
-        assertGt(out, capital + 480e6, "480 of the 539 USDC discount for two seconds in the vault");
+        assertLe(out - capital, DISCOUNT * 2 / vault.DISCOUNT_VESTING(), "about a cent, not 480 USDC");
+    }
+
+    /// @dev `secs` later, with a fresh snapshot: the vault reverts on one older than two minutes.
+    function _wait(uint256 secs) internal {
+        _nextBlock(secs - 1);
+        _post(gateway.executedNonce()); // one second on its own
     }
 
     /// @dev What `who` would get for all its shares at the current share price.

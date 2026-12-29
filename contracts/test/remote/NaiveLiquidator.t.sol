@@ -39,7 +39,8 @@ contract NaiveLiquidatorTest is RemoteBase {
         uint256 before = vault.totalAssets();
         vm.prank(keeper);
         vault.liquidate(market, borrower2, SEIZE);
-        assertGt(vault.totalAssets(), before, "bought at a discount, marked at the oracle, hedged");
+        assertEq(vault.totalAssets(), before, "bought at a discount: no loss, and the gain is not in the price yet");
+        assertGt(vault.lockedDiscount(), 0, "it vests");
         assertEq(vault.inventory(), SEIZE, "nothing dumped into the thin pool");
     }
 

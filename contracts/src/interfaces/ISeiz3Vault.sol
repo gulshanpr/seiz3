@@ -41,6 +41,8 @@ interface ISeiz3Vault {
     event RiskSet(address risk);
     event MarginDepositDexSet(uint32 dex);
     event ApiWalletAdded(address wallet, string name);
+    /// @param locked every discount still vesting, this one included; all of it is in the share price at `until`
+    event DiscountLocked(uint256 discount, uint256 locked, uint256 until);
 
     // ─── errors ───────────────────────────────────────────────────────────
     error VaultPaused();
@@ -115,4 +117,5 @@ interface ISeiz3Vault {
     function marginShortfall() external view returns (uint256);
     function marginTarget() external view returns (uint256);
     function instantLiquidity() external view returns (uint256);
+    function lockedDiscount() external view returns (uint256);
 }
