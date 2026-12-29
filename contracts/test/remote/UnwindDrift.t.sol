@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
-/// @notice Audit finding 09: `unwindStep` checks the hedge only as it stands before the sale. A short that is already
-///         `maxUnhedged` over the stock passes, and the sale then adds up to `maxUnhedged` more.
+/// @notice Audit finding 09: `unwindStep` checked the hedge only as it stood before the sale. A short already
+///         `maxUnhedged` over the stock passed, and the sale then added up to `maxUnhedged` more. Now a step sells only
+///         what keeps the short within the limit, and at the limit it buys the short back instead of selling.
 /// @dev Each test starts with the vault Idle, 40 NVDA of stock, a short of 40 and the pool on the oracle price.
 contract UnwindDriftTest is RemoteBase {
     int64 internal constant MAX = 2000; // maxUnhedged in Core size units: 2 NVDA
+    uint256 internal constant CHUNK = 2e18; // the same in NVDAx: the most one step sells
 
     function setUp() public override {
         super.setUp();
@@ -16,34 +19,50 @@ contract UnwindDriftTest is RemoteBase {
         assertEq(risk.get().maxUnhedged, uint64(MAX));
     }
 
-    // ─── proof of concept: these pass on the vulnerable contract ──────────
+    // ─── the short no longer ends up twice the limit over the stock ───────
 
     /// @dev HyperCore rejects one buy-back (an IOC order that finds no ask). The sync accepts the 2 NVDA that leaves,
-    ///      since it is within the limit, and the next step sells 2 more.
-    function test_poc_twoUnwindsLeaveTheShortTwiceTheLimitOverTheStock() public {
+    ///      since it is within the limit. The next step used to sell 2 more on top.
+    function test_unwind_atTheLimitBuysTheShortBackInsteadOfSelling() public {
         _unwind();
         core.setDropNext(1);
-        _relay();
-        _sync();
+        _settle();
         assertEq(_overShort(), MAX, "at the limit, and the vault calls that hedged");
-        (int64 delta,) = _pending();
-        assertEq(delta, 0);
+        assertEq(_pendingDelta(), 0);
 
+        uint256 usdcBefore = usdc.balanceOf(address(vault));
+        uint256 assetsBefore = vault.totalAssets();
         _unwind();
-        assertEq(vault.inventory(), SEIZE - 4e18, "the vault sold 2 more");
-        assertEq(_overShort(), 2 * MAX, "twice the limit");
+        assertEq(vault.inventory(), SEIZE - CHUNK, "nothing sold");
+        assertEq(usdc.balanceOf(address(vault)), usdcBefore);
+        assertApproxEqAbs(vault.totalAssets(), assetsBefore, vault.lockedGain() / 100, "only vesting moves it");
+        assertEq(_overShort(), MAX, "not a unit further");
+        HyperCoreGateway.Order memory o = gateway.orders(gateway.actionCount());
+        assertTrue(o.isBuy && o.reduceOnly);
+        assertEq(_pendingDelta(), MAX, "the whole leftover is on its way back");
+
+        _settle();
+        assertEq(_overShort(), 0, "the short matches the stock again");
+        _unwind();
+        assertEq(vault.inventory(), SEIZE - 2 * CHUNK, "and the next step sells a full chunk");
     }
 
-    /// @dev One leftover is enough: any part of a buy-back that HyperCore doesn't fill comes on top of the next sale.
-    function test_poc_aHalfFilledBuyBackComesOnTopOfTheNextSale() public {
+    /// @dev HyperCore fills half of a buy-back: the next step sells the half there is room for, and one order buys back
+    ///      both.
+    function test_unwind_sellsTheRoomThatIsLeft() public {
         _unwind();
         core.setFillBps(5000);
-        _relay();
-        _sync();
+        _settle();
         assertEq(_overShort(), MAX / 2);
 
         _unwind();
-        assertEq(_overShort(), MAX + MAX / 2, "one and a half times the limit");
+        assertEq(vault.inventory(), SEIZE - CHUNK - CHUNK / 2);
+        assertEq(_overShort(), MAX, "up to the limit, not past it");
+        assertEq(_pendingDelta(), MAX);
+
+        core.setFillBps(10_000);
+        _settle();
+        assertEq(_overShort(), 0);
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
@@ -53,6 +72,16 @@ contract UnwindDriftTest is RemoteBase {
         _wait(risk.cooldown());
         vm.prank(keeper);
         vault.unwindStep();
+    }
+
+    /// @dev HyperCore handles what the vault sent, and the vault looks at the result.
+    function _settle() internal {
+        _relay();
+        _sync();
+    }
+
+    function _pendingDelta() internal view returns (int64 delta) {
+        (delta,) = _pending();
     }
 
     /// @dev How far HyperCore's short is over the vault's stock, in Core size units.

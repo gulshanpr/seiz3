@@ -394,7 +394,9 @@ contract Seiz3VaultRemote is
     // ═══ unwind ════════════════════════════════════════════════════════════
 
     /// @notice Sell one chunk of NVDAx into v4 and queue a reduce-only buy of the short it no longer needs.
-    /// @dev chunk ≤ maxUnhedged keeps the brief over-hedge (stock sold, buy not landed) inside the invariant.
+    /// @dev Until that buy lands, the short is over the stock by the chunk plus whatever HyperCore left unfilled of
+    ///      earlier buys. The chunk is sized to keep the two together within `maxUnhedged`. If that leaves nothing to
+    ///      sell, the step only buys the short back: `syncHedge` calls such a gap hedged and would leave it.
     ///      The swap's price limit caps impact at `maxImpactBps`; `minOut` is measured against the Core oracle,
     ///      the price the short is bought back at.
     function unwindStep() external nonReentrant {
@@ -407,15 +409,16 @@ contract Seiz3VaultRemote is
         lastUnwindAt = uint64(block.timestamp);
 
         uint64 corePx = _oraclePx();
+        (int64 actual, uint256 chunk) = _saleLimit(inv, r);
+        if (chunk == 0) {
+            _buyBack(actual, corePx, r); // on HyperCore: the pool's price doesn't matter
+            return;
+        }
+
         uint256 pxUsdc = _corePxUsdc(corePx);
         (uint160 sqrtPriceX96, uint256 poolPx) = UnwindLib.poolPrice(poolManager, poolKey, nvdaxIsCurrency0);
         if (Units.diffBps(poolPx, pxUsdc) > r.oracleBandBps) revert OracleBand();
 
-        // never sell stock the short doesn't cover: the confirmed hedge must still be in place on Core
-        int64 actual = gateway.position(address(this), perpIndex).szi;
-        if (_abs(_target() - actual) > r.maxUnhedged) revert HedgeDrift();
-
-        uint256 chunk = Math.min(inv, Units.fromCoreSize(r.maxUnhedged, szDecimals));
         uint160 limit = UnwindLib.impactLimit(sqrtPriceX96, r.maxImpactBps, nvdaxIsCurrency0);
         inUnwind = true;
         (uint256 sold, uint256 usdcOut) = abi.decode(poolManager.unlock(abi.encode(chunk, limit)), (uint256, uint256));
@@ -442,11 +445,9 @@ contract Seiz3VaultRemote is
         RiskParams.Params memory r = risk.get();
         if (sold == 0 || sold > inv || sold > Units.fromCoreSize(r.maxUnhedged, szDecimals)) revert OverCap();
 
-        int64 actual = gateway.position(address(this), perpIndex).szi;
-        if (_abs(_target() - actual) > r.maxUnhedged) revert HedgeDrift();
-        // the short may be over the stock already, and what is sold adds to that: check the gap this sale leaves too
-        int64 targetAfter = -int64(Units.toCoreSize(inv - sold, szDecimals));
-        if (targetAfter - actual > int64(r.maxUnhedged)) revert HedgeDrift();
+        // the short may be over the stock already, and what is sold adds to that: sell no more than there is room for
+        (int64 actual, uint256 most) = _saleLimit(inv, r);
+        if (sold > most) revert HedgeDrift();
         uint64 corePx = _oraclePx();
         if (usdcIn < Units.value(sold, _corePxUsdc(corePx))) revert Slippage();
 
@@ -651,14 +652,30 @@ contract Seiz3VaultRemote is
         RiskParams.Params memory r
     ) internal {
         inventory = inv - sold;
-        confirmedShort = actual;
         _bookTrade(usdcIn, Units.value(sold, _corePxUsdc(corePx)));
+        _buyBack(actual, corePx, r);
+    }
 
-        int64 gap = _target() - actual; // > 0: short is now bigger than the stock left
+    /// @dev Queue a reduce-only buy of the part of the short the stock doesn't need, if there is any.
+    function _buyBack(int64 actual, uint64 corePx, RiskParams.Params memory r) internal {
+        confirmedShort = actual;
+        int64 gap = _target() - actual; // > 0: the short is bigger than the stock
         if (gap > 0) {
             hedgeId = _newHedgeId();
             _sendHedge(gap, corePx, 1, r);
         }
+    }
+
+    /// @dev The short on Core, and the most NVDAx that can be sold before the short is more than `maxUnhedged` over the
+    ///      stock. 0 when it is at that limit already.
+    function _saleLimit(uint256 inv, RiskParams.Params memory r) internal view returns (int64 actual, uint256 most) {
+        actual = gateway.position(address(this), perpIndex).szi;
+        int64 gap = _target() - actual; // > 0: over the stock, e.g. by what HyperCore didn't fill of a buy-back
+        uint64 room = r.maxUnhedged;
+        // never sell stock the short doesn't cover: the confirmed hedge must still be in place on Core
+        if (_abs(gap) > room) revert HedgeDrift();
+        if (gap > 0) room -= uint64(gap);
+        most = Math.min(inv, Units.fromCoreSize(room, szDecimals));
     }
 
     /// @dev Anyone can make the vault buy or sell stock, so no trade may move the share price in one step: somebody would
