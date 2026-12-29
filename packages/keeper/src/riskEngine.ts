@@ -232,17 +232,22 @@ export class RiskEngineClient {
   }
 }
 
+/** The contract's revert inside a viem error, or null when the call failed some other way (timeout, RPC error). */
+export function revertOf(error: unknown): ContractFunctionRevertedError | null {
+  const found =
+    error instanceof BaseError
+      ? error.walk((e) => e instanceof ContractFunctionRevertedError)
+      : null;
+  return found instanceof ContractFunctionRevertedError ? found : null;
+}
+
 export function describeError(error: unknown): string {
   if (error instanceof Error) {
     const maybe = error as Error & { shortMessage?: string; cause?: unknown };
     if (typeof maybe.shortMessage === "string" && maybe.shortMessage.length > 0) {
       // viem's short message drops the decoded custom error (e.g. OracleBand); keep it in the log
-      const revert = error instanceof BaseError
-        ? error.walk((e) => e instanceof ContractFunctionRevertedError)
-        : null;
-      const name = revert instanceof ContractFunctionRevertedError
-        ? (revert.data?.errorName ?? revert.reason ?? revert.signature)
-        : undefined;
+      const revert = revertOf(error);
+      const name = revert?.data?.errorName ?? revert?.reason ?? revert?.signature;
       return name === undefined ? maybe.shortMessage : `${maybe.shortMessage} [${name}]`;
     }
     if (maybe.cause !== undefined && maybe.cause instanceof Error) {
