@@ -64,6 +64,10 @@ contract Seiz3VaultRemote is
 
     uint256 internal constant BPS = 10_000;
 
+    /// @dev The most HyperCore takes from an IOC order on a builder-deployed perp, rounded up: 0.045%, times 6 at the
+    ///      highest deployer share.
+    uint256 internal constant MAX_TAKER_FEE_BPS = 30;
+
     /// @notice How long a gain takes to reach the share price. Long enough to unwind the largest default liquidation
     ///         first (50,000 USDC, 2 NVDA every 5 minutes after hours: about 10 hours).
     uint256 public constant GAIN_VESTING = 1 days;
@@ -485,11 +489,11 @@ contract Seiz3VaultRemote is
             && block.timestamp >= uint256(p.sentAt) + risk.get().orderDelaySec && gateway.settled();
     }
 
-    /// @notice Margin to hold the target short plus one max-size liquidation, with buffer.
+    /// @notice Margin with which the vault takes one max-size liquidation on top of the target short.
     function marginTarget() public view returns (uint256) {
         RiskParams.Params memory r = risk.get();
         uint256 targetNotional = inventory == 0 ? 0 : Units.value(inventory, _corePxUsdc(_oraclePx()));
-        return _requiredMargin(targetNotional + r.maxLiquidation, r);
+        return _entryMargin(targetNotional + r.maxLiquidation, r);
     }
 
     /// @notice USDC the hedge account is short of to keep the buffer on the target short (funded on HyperCore).
@@ -625,7 +629,7 @@ contract Seiz3VaultRemote is
 
         uint256 margin = _dexAccountValue();
         marginFloat = margin;
-        if (margin < _requiredMargin(_shortNotional(confirmedShort, pxUsdc) + notional, r)) revert LowMargin();
+        if (margin < _entryMargin(_shortNotional(confirmedShort, pxUsdc) + notional, r)) revert LowMargin();
     }
 
     /// @dev Queues one IOC order of `delta` (negative = sell / more short) priced `hedgeCapBps` off the oracle,
@@ -771,8 +775,20 @@ contract Seiz3VaultRemote is
         return Units.value(Units.fromCoreSize(_abs(szi), szDecimals), pxUsdc);
     }
 
+    /// @dev Under this much for the short on Core, `_checkMargin` pauses the vault.
     function _requiredMargin(uint256 notional, RiskParams.Params memory r) internal pure returns (uint256) {
         return notional * (BPS + r.marginBufferBps) / (uint256(r.leverage) * BPS);
+    }
+
+    /// @dev What a liquidation must find in the account for a short of `notional`, its own included: enough for
+    ///      `_checkMargin` once the order has cost what it can. Were the two limits the same, anyone could pause the vault
+    ///      with a liquidation of the right size. The order may fill `hedgeCapBps` under the oracle price and pays a fee,
+    ///      and that price may rise by `oracleBandBps`: the lending oracle may be that far ahead already. All of the short
+    ///      counts for the order's cost, since a buy-back in flight can cost as much on the part it closes.
+    function _entryMargin(uint256 notional, RiskParams.Params memory r) internal pure returns (uint256) {
+        uint256 raised = notional * (BPS + r.oracleBandBps) / BPS;
+        uint256 cost = raised - notional + notional * (r.hedgeCapBps + MAX_TAKER_FEE_BPS) / BPS;
+        return _requiredMargin(raised, r) + cost;
     }
 
     function _abs(int64 x) internal pure returns (uint64) {

@@ -16,6 +16,8 @@
  *   2. syncHedge      paused for hedge/margin, nothing pending, no shortfall: only a sync clears it
  *   3. liquidate      not paused, borrower LTV > LLTV
  *   4. unwindStep     inventory > 0, cooldown elapsed (also under a margin pause: it raises cash)
+ *   With 3 and 4 both possible they take turns by block: the vault may refuse the liquidation for a reason the keeper
+ *   can't see, and selling stock is what frees margin and cash for the next one.
  *
  * Extra rules:
  *   - owner pause => syncHedge (when pending) is the ONLY possible action.
@@ -23,8 +25,8 @@
  *     by buying from the hook, or a small short by having the vault liquidate a little. Once the sync is due as
  *     well, the two take turns by block. Only a bigger short, or one being retried, makes a liquidation wait.
  *   - `now` is the block timestamp the state was read at: the contract's clock.
- *   - Checks the keeper can't see from the EVM (pool vs Core price band, Core margin for a new
- *     short) are left to the eth_call simulation. A reverting simulation is skipped, never sent.
+ *   - Checks the keeper doesn't make itself (pool and lending oracle vs Core price band) are left to
+ *     the eth_call simulation. A reverting simulation is skipped, never sent.
  *   - The keeper never signs HyperCore orders. The vault queues them at the HyperCoreGateway and
  *     the relayer places them.
  *   - The keeper never moves margin: there is no USDC bridge from Base to HyperCore, so the hedge
@@ -195,13 +197,25 @@ export interface SeizeCaps {
    * shorts still in flight toward it.
    */
   readonly notional: bigint;
+  /** Vault LowMargin: the hedge account must carry the new short on top of the open one and those in flight. */
+  readonly margin: bigint;
   /** Morpho: the repaid shares can't exceed the borrower's debt shares. */
   readonly debt: bigint;
   /** Vault callback: idle USDC must cover the repayment plus withdrawReserve. */
   readonly cash: bigint;
 }
 
-export type SizingState = Pick<VaultState, "market" | "risk" | "idleUsdc" | "pendingHedge">;
+export type SizingState = Pick<
+  VaultState,
+  | "market"
+  | "risk"
+  | "idleUsdc"
+  | "pendingHedge"
+  | "inventory"
+  | "confirmedShort"
+  | "coreUsdc"
+  | "marginTarget"
+>;
 
 /** Stock whose short is still in flight, NVDAx. A buy-back in flight is not a short. */
 export function shortInFlight({ pendingHedge }: Pick<VaultState, "pendingHedge">): bigint {
@@ -230,16 +244,40 @@ function shaveBps(risk: VaultState["risk"]): bigint {
   return BPS - risk.oracleBandBps - 1n;
 }
 
+/**
+ * The largest short the hedge account's USDC carries, USDC. The rate is the vault's own: `marginTarget` is what it asks
+ * for its stock plus one `maxLiquidation`. Morpho's price will do for the stock: Core's can be the band away from it, and
+ * `seizeCaps` leaves that much on the whole short. `coreUsdc` includes spot USDC, which the vault doesn't count as
+ * margin; there is none once `to-xyz` has moved it.
+ */
+export function carriedShort({
+  market,
+  risk,
+  inventory,
+  coreUsdc,
+  marginTarget,
+}: Pick<VaultState, "market" | "risk" | "inventory" | "coreUsdc" | "marginTarget">): bigint {
+  if (marginTarget <= 0n) return 0n;
+  const stock = collateralValueUsdc(inventory, market.price);
+  return (coreUsdc * (stock + risk.maxLiquidation)) / marginTarget;
+}
+
 export function seizeCaps(borrower: BorrowerState, state: SizingState): SeizeCaps {
   const { price, lltv } = state.market;
   const { maxLiquidation, withdrawReserve } = state.risk;
   const shave = shaveBps(state.risk);
-  const cap =
-    price > 0n && shave > 0n ? (((maxLiquidation * shave) / BPS) * MORPHO_PRICE_SCALE) / price : 0n;
+  /** Stock worth `usdc` at the highest Core price the band allows, less what is `taken` already. */
+  const room = (usdc: bigint, taken: bigint): bigint => {
+    if (price <= 0n || shave <= 0n) return 0n;
+    const stock = (((usdc * shave) / BPS) * MORPHO_PRICE_SCALE) / price;
+    return stock > taken ? stock - taken : 0n;
+  };
   const inFlight = shortInFlight(state);
+  const open = state.confirmedShort < 0n ? -state.confirmedShort * CORE_SIZE_UNIT : 0n;
   return {
     collateral: borrower.collateral,
-    notional: cap > inFlight ? cap - inFlight : 0n,
+    notional: room(maxLiquidation, inFlight),
+    margin: room(carriedShort(state), open + inFlight),
     // borrowAssets is rounded up; Morpho's toAssetsDown is at most 1 lower.
     debt: seizableFor(borrower.borrowAssets - 1n, price, lltv),
     // the repayment goes shares-up then assets-up, which can add 2 units
@@ -250,7 +288,7 @@ export function seizeCaps(borrower: BorrowerState, state: SizingState): SeizeCap
 /** The largest `seizedAssets` the vault and Morpho will both accept. */
 export function maxSeized(borrower: BorrowerState, state: SizingState): bigint {
   const caps = seizeCaps(borrower, state);
-  return [caps.notional, caps.debt, caps.cash].reduce(
+  return [caps.notional, caps.margin, caps.debt, caps.cash].reduce(
     (min, cap) => (cap < min ? cap : min),
     caps.collateral,
   );
@@ -384,14 +422,17 @@ export function evaluate(state: VaultState, now: bigint): Decision {
 
   // 3. New liquidation, only when not paused.
   const liquidation = pickLiquidation(state);
-  if (liquidation !== null) return { action: liquidation, reason: "liquidate-ready" };
+  const unwindDue =
+    state.inventory > 0n && cooldownElapsed(state.lastUnwindAt, now, unwindCooldownSec(state));
+  if (liquidation !== null && (!unwindDue || state.blockNumber % 2n === 0n)) {
+    return { action: liquidation, reason: "liquidate-ready" };
+  }
 
   // 4. Unwind inventory in small chunks. Under a margin pause this is how the vault raises cash.
   if (state.inventory > 0n) {
-    if (!cooldownElapsed(state.lastUnwindAt, now, unwindCooldownSec(state))) {
-      return { action: null, reason: "unwind-cooldown" };
-    }
-    return { action: { kind: "unwindStep" }, reason: "unwind-ready" };
+    return unwindDue
+      ? { action: { kind: "unwindStep" }, reason: "unwind-ready" }
+      : { action: null, reason: "unwind-cooldown" };
   }
 
   if (state.pauseFlags !== 0n) {
@@ -490,6 +531,7 @@ function guardLiquidate(
   const caps = seizeCaps(borrower, state);
   if (action.seizedAssets > caps.collateral) return fail("size-exceeds-collateral");
   if (action.seizedAssets > caps.notional) return fail("size-exceeds-max-liquidation");
+  if (action.seizedAssets > caps.margin) return fail("size-exceeds-margin");
   if (action.seizedAssets > caps.debt) return fail("size-exceeds-debt");
   if (action.seizedAssets > caps.cash) return fail("size-exceeds-cash");
   if (belowMinimum(action.seizedAssets, state)) return fail("size-below-minimum");

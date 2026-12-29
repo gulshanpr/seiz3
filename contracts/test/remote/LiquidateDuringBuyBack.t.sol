@@ -215,10 +215,12 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
 
     /// @dev The buy-back may never fill, so the short it is closing needs margin next to the new one.
     function test_liquidate_needsMarginForTheShortBeingBoughtBack() public {
-        RiskParams.Params memory r = risk.get();
-        uint256 notional = Units.value(79e18, CRASH_PX);
-        uint256 marginFor79 = notional * (10_000 + r.marginBufferBps) / (uint256(r.leverage) * 10_000);
-        core.forceDexBalance(hedge, uint64(marginFor79));
+        RiskParams.Params memory r = risk.params();
+        r.maxLiquidation = Units.value(39e18, CRASH_PX);
+        _setRisk(r);
+        core.forceDexBalance(hedge, uint64(vault.marginTarget())); // for the 40 NVDA it holds and 39 more
+        r.maxLiquidation = Units.value(SEIZE, CRASH_PX); // only the margin is in the way
+        _setRisk(r);
         _post(gateway.executedNonce());
         rival.buy(2e18);
 

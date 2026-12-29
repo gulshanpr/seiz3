@@ -107,7 +107,10 @@ export const baseConfig: Config = {
   gasLimitMarginBps: 2500n,
 };
 
-/** Idle vault: no stock, no short, margin exactly at target (1000 × 1.2 / 3 = 400 USDC). */
+/**
+ * Idle vault: no stock, no short, margin exactly at target: for 1000 USDC of short after a 1.5% rise (1015 × 1.2 / 3), plus
+ * what that rise, a fill 1% under the oracle and a 0.3% fee would cost it (15 + 10 + 3) = 434 USDC.
+ */
 export const baseState: VaultState = {
   blockNumber: 1000n,
   blockTimestamp: NOW,
@@ -118,9 +121,9 @@ export const baseState: VaultState = {
   pauseFlags: 0n,
   lastUnwindAt: 0n,
   idleUsdc: USDC(100_000),
-  coreUsdc: USDC(400),
+  coreUsdc: USDC(434),
   marginShortfall: 0n,
-  marginTarget: USDC(400),
+  marginTarget: USDC(434),
   marketOpen: true,
   risk: baseRisk,
   market: baseMarket,
