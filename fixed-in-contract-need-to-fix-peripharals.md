@@ -81,3 +81,21 @@ Came up with audit finding 11 too. Minor: nothing is wrong while the vault keeps
 - **Cause:** the script takes the band from [`DeployHelpers.defaultRisk()`](contracts/script/SeedPool.s.sol#L117), not from the deployed `RiskParams`.
 - **Checked:** in a Foundry test on 2026-12-30, with the vault's band at 0.5%, a pool 1% off was seeded where it was.
 - **To do:** read `params().oracleBandBps` from the `riskParams` address in the deployment file.
+
+## The redeployed vault needs more margin for the same liquidation
+
+Came up with audit finding 14 (a liquidation at the margin limit pauses the vault). No funds at risk: with too little margin the vault takes smaller liquidations.
+
+- **Problem:** a liquidation now needs 43.4% of its short as margin instead of 40%. The live hedge account's 115 USDC carries about 1.2 NVDA at a time instead of 1.3, and a liquidation at the 50,000 USDC cap needs 21,700 USDC instead of 20,000.
+- **The alert comes too late:** the bots report low margin under [`ALERT_CORE_USDC`](packages/bots/src/env.ts#L69), 60 by default. One faucet drip (1 NVDAx at $217) needs 94 USDC, and needed 87 before, so the default was already too low.
+- **To do with the redeploy:** start the new keeper before the new vault, or together with it. It works with the old vault too, but the old keeper gets stuck on a borrower the margin can't carry and stops selling stock. Two faucet drips at once need about 190 USDC on the hedge account: add it before `activate`, or later with `scripts/base-stack.sh sepolia margin <usdc>`.
+- **To do in the bots:** raise the default of `ALERT_CORE_USDC` to 100.
+
+## The vault is close to the contract size limit
+
+Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything yet: the fixes for 14 to 17 fit together.
+
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 174 left with the fixes up to 14. Measured on 2026-12-30 with the open branches merged on top: 129 left with 15, 124 with 16 and 81 with 17. Findings 18, 19 and 20 don't change the vault. 22, 27 and 28 still might.
+- **To do when a fix doesn't fit:** remove the five functions that only revert with [`NoBridge`](contracts/src/remote/Seiz3VaultRemote.sol#L134) (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`), three of them also from [`ISeiz3Vault`](contracts/src/interfaces/ISeiz3Vault.sol). Only `test_marginMoves_haveNoBridge` calls them. That leaves 311 bytes instead of 81.
+- **If that isn't enough:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
+- **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.

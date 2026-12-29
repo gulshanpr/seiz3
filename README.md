@@ -168,7 +168,7 @@ Open `http://localhost:3001/try` (or [seiz3.xyz/try](https://seiz3.xyz/try)) wit
 4. **Get liquidated** live: the keeper liquidates you, the vault holds your NVDAx, and the relayer shorts it on HyperCore.
 5. **Watch it unwind** on the dashboard: first to a buyer through the v4 hook at its ask, then into the pool, each sale bought back on HyperCore. The keeper waits up to 60 s for a buyer after each liquidation (`BUYER_WINDOW_SEC`), the bots' buyer takes the first fill, and the pool sits just over the hook's ask while the vault holds stock (`POOL_ABOVE_ASK_BPS`), so you can also buy from the vault on the Swap card yourself.
 
-The hedge account's 115 USDC of HyperCore margin covers about 1.2 NVDA of short at the vault's 3× margin check: one faucet drip per liquidation fits; bigger positions need more margin on `0x6011…40cB`: run `scripts/base-stack.sh sepolia margin <usdc>`, send the USDC on HyperCore while it waits, then `to-xyz`.
+The hedge account's 115 USDC of HyperCore margin covers about 1.2 NVDA of short at the vault's 3× margin check: one faucet drip per liquidation fits, and the keeper takes a bigger position in parts, as the stock it already holds is sold. For more at a time, add margin on `0x6011…40cB`: run `scripts/base-stack.sh sepolia margin <usdc>`, send the USDC on HyperCore while it waits, then `to-xyz`.
 
 ### Live on Base Sepolia
 
@@ -207,6 +207,7 @@ What keeps a round clean (found by auditing the hedge account's HyperCore order 
 - **It mirrors the vault's rules, the contract decides.** Pauses, cooldowns and Morpho's liquidation maths (seize no more than the debt and idle USDC can repay) are checked before simulating; an `eth_call` that reverts anyway (pool or lending oracle out of band, low HyperCore margin, stale gateway) is skipped and logged with its error name, not sent and not counted by the breaker.
 - **Losing a race is not a failure.** Anyone may call `syncHedge`, `liquidate` and `unwindStep` or buy from the hook, so another transaction can land between the keeper's simulation and its own. When one of its transactions reverts, the keeper replays the call on the block that mined it: if the vault refuses it there, the result is logged as `overtaken` and the breaker doesn't count it. Otherwise a few dust purchases would be enough to stop the keeper.
 - **A liquidation goes ahead of a buy-back or a smaller short.** With either in flight the keeper still liquidates, sized to what is left of `maxLiquidation`. Once the sync is due the two take turns, block by block: the sync may be held for an ask and the vault may refuse the liquidation, and neither may starve the other. A borrower with less than the vault's minimum to seize is passed over.
+- **It seizes what the margin carries.** A borrower too big for the hedge account's margin is taken in part, at the vault's own rate (`marginTarget()`). With stock to sell as well, liquidations and unwinds take turns, block by block: the sale is what frees the margin, so a liquidation the vault refuses must not hold it up.
 - **Block clock.** Order delays and cooldowns are compared against the latest block's timestamp, the clock the vault uses.
 - **No margin moves.** The hedge account is funded on HyperCore; once its margin is back the keeper syncs to clear a margin pause.
 
