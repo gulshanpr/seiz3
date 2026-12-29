@@ -38,7 +38,8 @@
 #   scripts/base-stack.sh sepolia bots         # own terminal: oracle follower, pool rebalancer, HyperCore market maker
 #   scripts/base-stack.sh sepolia crash        # market C 1.4% under HyperCore's oracle → liquidate → relayer shorts
 #   scripts/base-stack.sh sepolia release | borrow <nvdax> | hook-fill <usdc> | status
-#   scripts/base-stack.sh sepolia cre [--broadcast] | cre-loop   # Chainlink CRE → RiskParams + the gateway
+#   scripts/base-stack.sh sepolia cre [--broadcast] | cre-loop   # Chainlink CRE → RiskParams + the gateway (fork only)
+#   scripts/base-stack.sh sepolia cre-forwarder [off]   # what RiskParams and the gateway trust; off: no forwarder
 #   scripts/base-stack.sh sepolia live         # all of the services above in one terminal, or in docker instead:
 #   pnpm base:up                               # docker-compose.base.yml: each container runs this script's command
 set -euo pipefail
@@ -56,6 +57,10 @@ SZ_DECIMALS=3
 CRASH_BPS=140 # liquidatable, and inside the vault's 150 bps oracle band
 LTV_BPS=7680  # RemoteActors.s.sol
 ZERO=0x0000000000000000000000000000000000000000
+# CRE forwarders (DeployHelpers.sol), lower case: CRE_OFF is an address nobody can send from; Chainlink's simulation
+# forwarder checks no signature, so a receiver that trusts it takes anyone's report
+CRE_OFF=0x000000000000000000000000000000000000dead
+SIM_FORWARDER=0x82300bd7c3958625581cc2f77bc6464dcecdf3e5
 
 case $NET in
   local | fork)
@@ -150,6 +155,8 @@ call() {
 
 usd() { cast format-units "$1" 6; }
 
+lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
+
 # HyperCore's NVDA oracle in USDC 6 dec, as the vault sees it: the gateway's last snapshot, else Hyperliquid's API
 oracle_usd6() {
   local raw=""
@@ -192,9 +199,13 @@ infra() {
 }
 
 deploy() {
-  local relayer
+  local relayer cre_simulation=false
   relayer=$(cast wallet address "${RELAYER_PK:?set BASE_RELAYER_PRIVATE_KEY or BASE_HEDGE_PRIVATE_KEY}")
-  NETWORK=$NETWORK USDC_ADDRESS=$(json "$INFRA_JSON" usdc) MORPHO_ADDRESS=$(json "$INFRA_JSON" morpho) \
+  # only the fork trusts Chainlink's simulation forwarder (`cre --broadcast` lands there): it checks no signature, so
+  # anyone could post the gateway's snapshot, the vault's share price, through it. Elsewhere CRE is off.
+  [[ $NET == fork ]] && cre_simulation=true
+  CRE_SIMULATION=$cre_simulation \
+    NETWORK=$NETWORK USDC_ADDRESS=$(json "$INFRA_JSON" usdc) MORPHO_ADDRESS=$(json "$INFRA_JSON" morpho) \
     POOL_MANAGER_ADDRESS=$(json "$INFRA_JSON" poolManager) SWAP_ROUTER=$(json "$INFRA_JSON" swapRouter) \
     NVDAX_ADDRESS=$ZERO PERP_ASSET=$PERP_ASSET PERP_DEX_INDEX=$PERP_DEX_INDEX SZ_DECIMALS=$SZ_DECIMALS \
     SEED_DEPOSIT=${SEED_DEPOSIT:-10000000} RELAYER_ADDRESS=$relayer HEDGE_ACCOUNT=${HEDGE:?no hedge account} \
@@ -661,7 +672,8 @@ cre_config() {
 }
 
 # One run of the CRE workflow with the Base Sepolia config: RiskParams + the DON's snapshot of the hedge account to the
-# gateway. --broadcast sends both reports through Base Sepolia's simulation forwarder (CRE_PRIVATE_KEY pays the gas).
+# gateway. --broadcast sends both reports through Base Sepolia's simulation forwarder (CRE_PRIVATE_KEY pays the gas);
+# they land only on a fork, whose deploy trusts that forwarder. On sepolia the receivers refuse them (cre-forwarder).
 cre_feed() {
   [[ $NET != local ]] || { echo "cre needs Base Sepolia's Chainlink forwarder: sepolia, or a fork of it" >&2; exit 1; }
   local cli target=base-sepolia-settings
@@ -679,9 +691,45 @@ cre_feed() {
 
 # cre-off: RiskParams ignores the feed and the owner's values apply; cre-on [age]: back on (default 300 s)
 cre_age() {
+  if [[ $1 != 0 ]] && [[ $(lower "$(call "$(json "$DEP_JSON" riskParams)" "getForwarderAddress()(address)")") == "$CRE_OFF" ]]; then
+    echo "RiskParams trusts no forwarder (cre-forwarder), so no report could land and the feed would go stale:" \
+      "no liquidations after ${1}s. Left off." >&2
+    exit 1
+  fi
   send "$(json "$DEP_JSON" riskParams)" "setMaxReportAge(uint32)" "$1"
   echo "RiskParams maxReportAge=$(call "$(json "$DEP_JSON" riskParams)" "maxReportAge()(uint32)")s," \
     "marketOpen=$(call "$(json "$DEP_JSON" riskParams)" "marketOpen()(bool)")"
+}
+
+# cre-forwarder: the forwarder RiskParams and the gateway take CRE reports from. cre-forwarder off: none (CRE_OFF), as
+# a stack needs while CRE is off; never address(0), which ReceiverTemplate reads as "anyone".
+cre_forwarder() {
+  local risk gateway
+  risk=$(json "$DEP_JSON" riskParams)
+  gateway=$(json "$DEP_JSON" hyperCoreGateway)
+  case ${1:-} in
+    "") ;;
+    off)
+      send "$risk" "setForwarderAddress(address)" "$CRE_OFF"
+      send "$gateway" "setForwarderAddress(address)" "$CRE_OFF"
+      ;;
+    *)
+      echo "usage: cre-forwarder [off]" >&2
+      exit 1
+      ;;
+  esac
+  forwarder_of RiskParams "$risk"
+  forwarder_of HyperCoreGateway "$gateway"
+}
+
+forwarder_of() { # forwarder_of <name> <receiver>
+  local f
+  f=$(lower "$(call "$2" "getForwarderAddress()(address)")")
+  case $f in
+    "$CRE_OFF") echo "$1: no forwarder (CRE off), no report lands" ;;
+    "$SIM_FORWARDER") echo "$1: Chainlink's simulation forwarder $f, anyone can post reports (cre-forwarder off)" ;;
+    *) echo "$1: forwarder $f" ;;
+  esac
 }
 
 cre_loop() {
@@ -795,12 +843,13 @@ case $CMD in
   cre-loop) cre_loop ;;
   cre-off) cre_age 0 ;;
   cre-on) cre_age "${1:-300}" ;;
+  cre-forwarder) cre_forwarder "${1:-}" ;;
   round) round ;;
   *)
     echo "usage: scripts/base-stack.sh local|sepolia up | infra | deploy | markets | seed deep|thin <usdc> | actors |" \
       "relayer | activate | keeper | bots | price <usd> | monday [usd] | crash | release | borrow <nvdax> |" \
       "hook-fill <usdc> [push] | status | hedge-status | to-xyz <usdc> | from-xyz <usdc> | cre [--broadcast] |" \
-      "cre-loop | round" >&2
+      "cre-loop | cre-off | cre-on [age] | cre-forwarder [off] | round" >&2
     exit 1
     ;;
 esac

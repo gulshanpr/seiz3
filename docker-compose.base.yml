@@ -75,7 +75,8 @@ services:
       retries: 60
 
   # No Chainlink CRE service: the bots' market feed sets RiskParams as its owner (maxReportAge 0). The CRE workflow
-  # (packages/cre) still simulates by hand: scripts/base-stack.sh sepolia cre | cre-loop, then cre-on.
+  # (packages/cre) still simulates by hand (scripts/base-stack.sh sepolia cre); its reports land only on a fork, since
+  # the live RiskParams and gateway trust no forwarder (scripts/base-stack.sh sepolia cre-forwarder).
 
   web:
     build:

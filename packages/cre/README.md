@@ -40,7 +40,7 @@ What reads it:
 - A report older than `maxReportAge` (300 s, five cron runs) fails closed: `maxLiquidation` 0 and after-hours pricing.
 - Reports must arrive in observation order, and no more than 60 s ahead of the block.
 - `setMaxReportAge(0)` turns the feed off; the owner's `setMarketOpen` and caps apply again.
-- The forwarder is pinned. `setExpectedWorkflowId` / `setExpectedAuthor` pin the workflow too.
+- The forwarder is pinned, and it must check the DON's signatures (Chainlink's `KeystoneForwarder`). `setExpectedWorkflowId` / `setExpectedAuthor` pin the workflow too, but only behind such a forwarder: the simulation one passes on whatever metadata its caller wrote.
 
 The vault loads both RiskParams values through `risk.get()` and `risk.marketOpen()`.
 
@@ -77,9 +77,10 @@ With the CRE CLI against Base Sepolia, from the repo root. `CRE_PRIVATE_KEY` in 
 
 ```bash
 scripts/base-stack.sh sepolia cre                 # dry run
-scripts/base-stack.sh sepolia cre --broadcast     # both reports land: RiskParams + the gateway
-scripts/base-stack.sh sepolia cre-loop            # a report every minute, as a DON would (the docker `cre` service)
+scripts/base-stack.sh fork cre --broadcast        # both reports land on a fork: RiskParams + the gateway
+scripts/base-stack.sh fork cre-loop               # a report every minute, as a DON would
 scripts/base-stack.sh sepolia cre-off             # nothing will report: the owner's values apply again (cre-on to undo)
+scripts/base-stack.sh sepolia cre-forwarder       # the forwarder each receiver trusts (off: none)
 ```
 
 Or by hand:
@@ -92,7 +93,7 @@ cre workflow simulate base-feed --target base-sepolia-settings                 #
 cre workflow simulate base-feed --target base-sepolia-settings --broadcast     # sends them through the forwarder
 ```
 
-RiskParams and the gateway on Base Sepolia trust the **simulation** forwarder `0x8230…f3e5`, which is what `--broadcast` writes through (`DeployRemote.s.sol`; `CRE_PRODUCTION=true` pins the production forwarder instead, for a workflow deployed to the DON).
+`--broadcast` writes through the **simulation** forwarder `0x8230…f3e5`, which checks no signature: a receiver that trusts it takes anyone's report. So only a fork trusts it (`scripts/base-stack.sh fork deploy` sets `CRE_SIMULATION=true`), and RiskParams and the gateway on Base Sepolia trust no forwarder (`cre-forwarder off`). `CRE_PRODUCTION=true` pins the production forwarder instead, for a workflow deployed to the DON (`DeployHelpers.creForwarder`).
 
 Then check what landed:
 
@@ -106,7 +107,7 @@ cast call <riskParams> 'get()((uint256,uint64,uint16,uint16,uint16,uint16,uint16
 - **A simulated feed goes stale.** Nothing reruns the simulation every minute the way a DON would, so once `cre-loop` stops, `maxReportAge` passes and liquidations stop (by design). Keep `cre-loop` running, or `cre-off` to go back to the owner's values.
 - **The entry calls `main()` bare.** `cre-compile` appends its own `main().catch(…)` unless it finds `main()` or `await main()`; `void main()` isn't recognised, so the handler ran twice and the second run failed the simulation.
 - **A mined forwarder tx isn't a landed report.** The forwarder catches the receiver's revert (e.g. a report out of order), so the workflow also checks `receiverContractExecutionStatus`.
-- **Anyone can call the simulation forwarder.** It doesn't check DON signatures. After the first `--broadcast`, pin the workflow with `setExpectedWorkflowId`, or `setExpectedAuthor` plus `setExpectedWorkflowName`. Production uses the real forwarder, which checks the DON's signatures.
+- **Anyone can call the simulation forwarder.** It doesn't check DON signatures, and it hands the receiver whatever metadata its caller wrote, so pinning the workflow (`setExpectedWorkflowId`, `setExpectedAuthor`, `setExpectedWorkflowName`) keeps no one out. A receiver that holds or prices funds must never trust it: through the gateway, anyone could set the vault's share price ([UnauthenticatedForwarder.t.sol](../../contracts/test/remote/UnauthenticatedForwarder.t.sol)). Production uses the real forwarder, which checks the DON's signatures; pin the workflow there.
 - **The status must match on every node.** A run that lands on an open/close boundary can see nodes disagree; it fails, and the next minute's run reports.
 - **Capacity is the visible book.** `l2Book` returns 20 levels a side. A band deeper than that is undercounted, which errs safe. `bookShareBps` (production 50%) leaves room for everyone else trading into the same bids.
 - **`observedAt` is the older of the two reads**, so a fresh book can't make an old market status look fresh.

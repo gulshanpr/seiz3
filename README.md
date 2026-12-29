@@ -85,7 +85,7 @@ Deploying needs the CREATE2 deployer `0x4e59b44847b379578588920cA78FbF26c0B4956C
 
 ## Chainlink CRE workflow
 
-> **Not running on the live stack (since 2026-12-18).** CRE needs a paid plan to keep running, so RiskParams' CRE feed is off (`maxReportAge` 0) and the bots' `market` feed sets the same two facts as the owner: the market flag from the NYSE calendar, the liquidation cap from HyperCore's book ([`marketFeed.ts`](packages/bots/src/marketFeed.ts), rules in [`shared/src/market.ts`](packages/shared/src/market.ts)). Unlike a CRE report, the owner's values don't expire if the bot stops. The workflow below still simulates by hand (`scripts/base-stack.sh sepolia cre`, then `cre-on`), and the bot stands by while the feed is on.
+> **Not running on the live stack (since 2026-12-18).** CRE needs a paid plan to keep running, so RiskParams' CRE feed is off (`maxReportAge` 0) and the bots' `market` feed sets the same two facts as the owner: the market flag from the NYSE calendar, the liquidation cap from HyperCore's book ([`marketFeed.ts`](packages/bots/src/marketFeed.ts), rules in [`shared/src/market.ts`](packages/shared/src/market.ts)). Unlike a CRE report, the owner's values don't expire if the bot stops. The workflow below still simulates by hand (`scripts/base-stack.sh sepolia cre`), but its reports land only on a fork: the live RiskParams and gateway take no CRE reports (`cre-forwarder off`), because the simulation forwarder they would arrive through checks no signature (see [Contract notes](#contract-notes)). The bot stands by whenever the feed is on.
 
 Three facts the contracts need but can't read on-chain come from a CRE workflow ([`packages/cre`](packages/cre), target `base-feed`):
 
@@ -110,7 +110,7 @@ The workflow also reads Chainlink's free **NVDA/USD Data Feed** on Ethereum and 
 
 A report older than `maxReportAge` (300 s) fails closed: no liquidations, and after-hours pricing. `setMaxReportAge(0)` hands control back to the owner's values. `scripts/base-stack.sh sepolia cre-loop` reports every minute, as a DON would; CRE reads RiskParams at the latest block, since Base Sepolia's finalized head trails by hours. How to run the CLI by hand is in [packages/cre/README.md](packages/cre/README.md).
 
-**Simulated with the CRE CLI, not deployed to the DON.** The `cre` service runs `cre workflow simulate base-feed --target base-sepolia-settings --broadcast` every minute, and both reports land on Base Sepolia through the simulation forwarder [`0x8230…f3e5`](https://sepolia.basescan.org/address/0x82300bd7c3958625581cc2F77bC6464dcEcDF3e5). One run on 2026-11-07, as the CLI logs it:
+**Simulated with the CRE CLI, not deployed to the DON.** Until 2026-12-18 the `cre` service ran `cre workflow simulate base-feed --target base-sepolia-settings --broadcast` every minute, and both reports landed on Base Sepolia through the simulation forwarder [`0x8230…f3e5`](https://sepolia.basescan.org/address/0x82300bd7c3958625581cc2F77bC6464dcEcDF3e5). That forwarder checks no signature, so anyone could post through it as well; the receivers no longer trust it. One run on 2026-11-07, as the CLI logs it:
 
 ```
 Seiz3 market feed: market closed (status 5), hedge capacity $478.74 within 100 bps, observed 1794020128,
@@ -150,7 +150,7 @@ pnpm codegen                              # forge build + wagmi ABIs → package
 `scripts/base-stack.sh local|fork|sepolia <command>` deploys and runs everything (its header has the full list):
 
 - **local**: plain anvil on :8546, Morpho/v4 bytecode set up like Base Sepolia's, MockHyperCore behind the relayer. `up`, `relayer`, `activate`, `keeper`, then `round`: weekend → borrow → crash → liquidate → relayed short → hook fill → relayed buy-back → Monday unwind → flat, each step checked.
-- **fork**: anvil forking Base Sepolia on :8547 (`anvil --fork-url https://sepolia.base.org --port 8547`): the same, against Morpho's and Uniswap's real deployments and Chainlink's real CRE forwarder (`cre --broadcast` lands both reports).
+- **fork**: anvil forking Base Sepolia on :8547 (`anvil --fork-url https://sepolia.base.org --port 8547`): the same, against Morpho's and Uniswap's real deployments and Chainlink's real CRE simulation forwarder, which the fork's deploy trusts (`CRE_SIMULATION`), so `cre --broadcast` lands both reports.
 - **sepolia**: `infra`, `deploy`, `markets`, `seed deep|thin`, `actors`, `extras`, fund the hedge account on HyperCore + `to-xyz`, `relayer`, `activate`, `keeper`, `bots`, `cre-loop`, then `crash` / `release` / `borrow` / `hook-fill` / `status`.
 
 `pnpm base:up` runs every service in docker (`docker-compose.base.yml`: risk engine, relayer, keeper, bots (with the market feed), API on :8788, web on :3001; `pnpm base:down` also takes the market maker's quotes off HyperCore). Each container runs `scripts/base-stack.sh sepolia <service>` with keys from `.env.local`. Without docker, `scripts/base-stack.sh sepolia live` starts the same services in one terminal (logs in `deployments/base-logs/`). Run one or the other, never both: two relayers place every HyperCore order twice.
@@ -213,6 +213,7 @@ What keeps a round clean (found by auditing the hedge account's HyperCore order 
 - **Unwind pricing.** Each chunk's swap stops at a `maxImpactBps` price limit, and `minOut` is checked against the Core oracle, the price the short is bought back at.
 - **The gateway decides freshness.** Every HyperCore read the vault or hook makes goes through the gateway's last snapshot; one older than `maxStateAge` reverts, so share maths, liquidations and hook fills fail closed.
 - **CRE report.** `RiskParams` is the CRE receiver (`ReceiverTemplate`, forwarder pinned); with its feed off (`maxReportAge` 0) the owner's values apply, which the `market` bot sets. The vault reads its cap and market flag through `risk.get()` / `risk.marketOpen()`.
+- **CRE forwarders.** RiskParams and the gateway take reports only from their forwarder, and a gateway report sets the vault's share price. Chainlink's simulation forwarder checks no signature, so a receiver that trusts it takes anyone's report, workflow pins or not: it passes on the metadata its caller wrote. `DeployRemote` trusts no forwarder unless asked (`DeployHelpers.CRE_OFF`, an address nobody sends from), and `scripts/base-stack.sh sepolia cre-forwarder off` moves a deployed stack there. Both receivers refuse every report while their forwarder is address(0), which `ReceiverTemplate` would read as anyone.
 - **Code size.** `UnwindLib` is a linked library to keep the vault under 24 KB; forge links it in scripts and tests. `Seiz3VaultRemote` is 21,935 bytes, 2,641 under the limit.
 - **Dust counts as flat.** Hook fills sell whole Core size units, so less than one unit of stock can be left behind. `syncHedge` treats that dust as no stock and closes the short fully, as the keeper already assumes.
 
