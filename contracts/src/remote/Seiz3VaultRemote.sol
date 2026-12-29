@@ -26,6 +26,7 @@ import {HedgeLib} from "../libs/HedgeLib.sol";
 import {UnwindLib} from "../libs/UnwindLib.sol";
 import {Units} from "../libs/Units.sol";
 import {VestingLib} from "../libs/VestingLib.sol";
+import {WithdrawQueueLib} from "../libs/WithdrawQueueLib.sol";
 import {HyperCoreGateway} from "./HyperCoreGateway.sol";
 
 /// @title Seiz3VaultRemote
@@ -53,6 +54,7 @@ contract Seiz3VaultRemote is
     using SafeERC20 for IERC20;
     using MarketParamsLib for MarketParams;
     using VestingLib for VestingLib.Schedule;
+    using WithdrawQueueLib for WithdrawQueueLib.Queue;
 
     // ─── pause flags ──────────────────────────────────────────────────────
     uint8 public constant PAUSE_HEDGE = 1; // hedge not confirmed after maxTries; cleared by a matching sync
@@ -104,6 +106,7 @@ contract Seiz3VaultRemote is
     // ─── LP state ─────────────────────────────────────────────────────────
     uint256 public queuedShares; // shares waiting in the withdrawal queue (held by the vault itself)
     mapping(address => uint256) public queued;
+    WithdrawQueueLib.Queue internal _queue; // each request's place in line
     VestingLib.Schedule internal _gains; // earned on liquidations and sales, not yet in the share price
 
     // ─── callback guards (transient storage) ──────────────────────────────
@@ -252,7 +255,7 @@ contract Seiz3VaultRemote is
     /// @notice Redeem now if idle USDC covers it; otherwise lock the shares in the queue. Queued shares stay in
     ///         `totalSupply`, so they keep sharing gains and losses until `claimQueued` prices and pays them.
     function requestWithdraw(uint256 shares) external nonReentrant {
-        if (shares == 0) revert ZeroAmount();
+        if (previewRedeem(shares) == 0) revert ZeroAmount(); // a hundred of these would block the LP's later claims
         if (shares > balanceOf(msg.sender)) revert ExceedsBalance();
 
         if (shares <= maxRedeem(msg.sender)) {
@@ -262,21 +265,20 @@ contract Seiz3VaultRemote is
         _transfer(msg.sender, address(this), shares);
         queued[msg.sender] += shares;
         queuedShares += shares;
+        _queue.join(msg.sender, shares);
         emit WithdrawQueued(msg.sender, shares);
     }
 
-    /// @notice Pay out as much of the caller's queue as free idle USDC allows, at the current share price.
+    /// @notice Pay out as much of the caller's queue as free idle USDC allows once everyone who asked earlier is
+    ///         covered, at the current share price.
     function claimQueued() external nonReentrant {
-        uint256 shares = queued[msg.sender];
-        if (shares == 0) revert NothingToClaim();
+        if (queued[msg.sender] == 0) revert NothingToClaim();
 
-        uint256 free = _freeIdle();
+        // the most shares that redeem for no more than the free USDC: one more would be worth over it
+        uint256 funded = _convertToShares(_freeIdle() + 1, Math.Rounding.Ceil) - 1;
+        uint256 shares = _queue.claim(msg.sender, queuedShares, funded);
         uint256 assets = previewRedeem(shares);
-        if (assets > free) {
-            shares = _convertToShares(free, Math.Rounding.Floor);
-            assets = previewRedeem(shares);
-        }
-        if (shares == 0 || assets == 0) revert NothingToClaim();
+        if (assets == 0) revert NothingToClaim();
 
         queued[msg.sender] -= shares;
         queuedShares -= shares;
