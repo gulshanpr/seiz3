@@ -12,14 +12,15 @@ import {RemoteBase} from "./RemoteBase.sol";
 /// @notice Audit finding 7 (.solidity-auditor/runs/20261223-030250/full-report.md): a hook purchase of any size used to
 ///         restart the cooldown between unwinds, so a buyer of 0.001 NVDA every five minutes kept the vault from selling
 ///         for as long as it liked. Now only `unwindStep` starts it.
-///         Not covered here: a buy-back in flight still holds an unwind back until it is synced, whatever its size, so a
-///         buyer who returns after every sync can still block it. That is finding 12 (no minimum fill in the hook).
+///         A buy-back in flight still holds an unwind back until it is synced. SmallHookFill.t.sol (finding 12) shows
+///         that starting one takes a real purchase.
 /// @dev Each test starts after hours with SEIZE of hedged stock and no order in flight. Sizes and times come from the
 ///      setup and from RiskParams, so the tests hold for any price, stock, chunk and cooldown.
 contract UnwindCooldownTest is RemoteBase {
-    uint256 internal constant DUST = 10 ** (18 - SZ_DEC); // one Core size unit, the least the hook sells
+    uint256 internal constant UNIT = 10 ** (18 - SZ_DEC); // one Core size unit
 
     address internal buyer = makeAddr("buyer");
+    uint256 internal smallest; // the least the hook sells at CRASH_PX
     uint256 internal settleSecs; // what an order takes from the sale to its confirmation
 
     function setUp() public override {
@@ -29,6 +30,7 @@ contract UnwindCooldownTest is RemoteBase {
         uint256 sentAt = vm.getBlockTimestamp();
         _settle();
         settleSecs = vm.getBlockTimestamp() - sentAt;
+        smallest = _smallestFill(CRASH_PX);
 
         _alignPool(CRASH_PX);
         _addLiquidity(_poolDepth(), 1000, "after the crash"); // the pool's first range may end above this price
@@ -39,9 +41,9 @@ contract UnwindCooldownTest is RemoteBase {
 
     // ─── purchases no longer hold the unwind back ─────────────────────────
 
-    function test_unwindStep_rightAfterADustPurchaseSettles() public {
+    function test_unwindStep_rightAfterTheSmallestPurchaseSettles() public {
         _wait(risk.cooldown());
-        _buy(DUST);
+        _buy(smallest);
         _settle();
         uint256 left = vault.inventory();
 
@@ -50,9 +52,10 @@ contract UnwindCooldownTest is RemoteBase {
         assertEq(vault.lastUnwindAt(), vm.getBlockTimestamp());
     }
 
-    /// @dev The buyer that used to stop the unwind: one size unit a second before every cooldown ends. The vault sells
-    ///      its stock in no more pushes than it would alone, each held up at most by the buy-back it has to wait for.
-    function test_unwind_keepsItsPaceUnderDustPurchases() public {
+    /// @dev The buyer that used to stop the unwind: the least it can buy, a second before every cooldown ends. The
+    ///      vault sells its stock in no more pushes than it would alone, each held up at most by the buy-back it has to
+    ///      wait for.
+    function test_unwind_keepsItsPaceUnderSmallPurchases() public {
         uint256 start = vm.snapshotState();
         (uint256 pushesAlone, uint256 secsAlone) = _sellEverything(false);
         vm.revertToState(start);
@@ -88,7 +91,7 @@ contract UnwindCooldownTest is RemoteBase {
         // late enough to matter, early enough to be settled a second before the cooldown ends
         uint256 lastChance = pushedAt + p.cooldownClosedSec - 1 - settleSecs;
         _waitUntil(bound(delay, vm.getBlockTimestamp(), lastChance));
-        _buy(bound(size, 1, p.maxUnhedged) * DUST);
+        _buy(bound(size, smallest / UNIT, p.maxUnhedged) * UNIT);
         assertEq(vault.lastUnwindAt(), pushedAt);
         _settle();
 
@@ -98,7 +101,8 @@ contract UnwindCooldownTest is RemoteBase {
 
     // ─── helpers ──────────────────────────────────────────────────────────
 
-    /// @dev Any cooldowns with room for two orders to settle in, and any chunk that leaves stock for four sales.
+    /// @dev Any cooldowns with room for two orders to settle in, and any chunk a buyer can take that leaves stock for
+    ///      four sales.
     function _setPace(uint256 closedSecs, uint256 openSecs, uint256 chunk)
         internal
         returns (RiskParams.Params memory p)
@@ -106,7 +110,7 @@ contract UnwindCooldownTest is RemoteBase {
         p = risk.params();
         p.cooldownClosedSec = uint32(bound(closedSecs, 2 * settleSecs + 1, 1 days));
         p.cooldownOpenSec = uint32(bound(openSecs, 2 * settleSecs + 1, 1 days));
-        p.maxUnhedged = uint64(bound(chunk, 1, SEIZE / DUST / 4));
+        p.maxUnhedged = uint64(bound(chunk, smallest / UNIT, SEIZE / UNIT / 4));
         _setRisk(p);
     }
 
@@ -120,10 +124,10 @@ contract UnwindCooldownTest is RemoteBase {
         _unwind();
     }
 
-    /// @dev Unwind as often as the cooldown allows until the stock is gone, with or without the dust buyer.
+    /// @dev Unwind as often as the cooldown allows until the stock is gone, with or without the small buyer.
     /// @return pushes how many unwinds it took
     /// @return secs from the first to the last of them
-    function _sellEverything(bool dusted) internal returns (uint256 pushes, uint256 secs) {
+    function _sellEverything(bool harassed) internal returns (uint256 pushes, uint256 secs) {
         uint256 start = vm.getBlockTimestamp();
         while (vault.inventory() != 0) {
             _unwind();
@@ -131,9 +135,9 @@ contract UnwindCooldownTest is RemoteBase {
             secs = vm.getBlockTimestamp() - start;
             _settle();
             uint256 ready = vault.lastUnwindAt() + risk.cooldown();
-            if (dusted && vault.inventory() != 0) {
+            if (harassed && vault.inventory() >= 2 * smallest) {
                 _waitUntil(ready - 1);
-                _buy(DUST);
+                _buy(smallest);
                 _settle();
             }
             _waitUntil(ready);
