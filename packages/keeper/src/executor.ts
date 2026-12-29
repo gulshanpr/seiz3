@@ -148,16 +148,19 @@ export function verifyEffect(before: VaultState, after: VaultState, action: Acti
   switch (action.kind) {
     case "syncHedge": {
       if (before.pendingHedge.delta === 0n) {
-        // a sync sent to clear a pause; it may also have found drift and re-sent a hedge
+        // a sync sent to clear a pause; it may also have found drift and re-sent a hedge, or found no margin for it
         const unpaused = (after.pauseFlags & (PAUSE_HEDGE | PAUSE_MARGIN)) === 0n;
         const resent = after.pendingHedge.delta !== 0n;
+        const refused = before.pauseFlags === 0n;
         return {
-          ok: unpaused || resent,
+          ok: unpaused || resent || refused,
           detail: unpaused
             ? "pause cleared"
             : resent
               ? `drift found, hedge ${after.pendingHedge.delta} sent`
-              : `still paused (flags ${after.pauseFlags})`,
+              : refused
+                ? `no margin for the short, vault paused (flags ${after.pauseFlags})`
+                : `still paused (flags ${after.pauseFlags})`,
         };
       }
       const cleared = after.pendingHedge.delta === 0n;
