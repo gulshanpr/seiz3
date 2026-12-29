@@ -54,3 +54,13 @@ Came up with audit finding 09 (two sales leave a short twice the allowed drift).
 - **Cause:** [`buildOperations`](packages/api/src/operations.ts#L17) starts an operation only on `LiquidationTaken` or `Unwound`. This step emits only `HedgeSent`, and [an order is left out](packages/api/src/operations.ts#L96) once the operation before it is confirmed.
 - **Checked:** reproduced in an API unit test on 2026-12-30.
 - **To do:** when a `HedgeSent` arrives after the last operation is confirmed, give it its own operation or add it to the last one. Start with a failing test in `operations.test.ts`.
+
+## With Chainlink CRE on, a late report can still send the short twice
+
+Came up with audit finding 10 (the gateway settles an order against an old position). That fix didn't cause it: the old gateway does the same. Unlike most other entries, the fix belongs in the contracts. It can't happen while CRE is off, as on the live stack. Fix it before turning CRE on.
+
+- **Problem:** CRE reads the position before HyperCore fills the short, but its report lands after the relayer's acknowledgement. If the relayer's HyperCore clock is also a second or more behind CRE's, the gateway takes the old position as the newer one, and `syncHedge` sends the short again.
+- **Cause:** [`_post`](contracts/src/remote/HyperCoreGateway.sol#L177) compares the two sources by time alone, and their clocks can differ. [`syncHedge`](contracts/src/remote/Seiz3VaultRemote.sol#L339) checks `settled()` only while an order is pending, so a report that lands after the short is confirmed does the same harm.
+- **Checked:** in Foundry tests on 2026-12-30, with the relayer's clock one second behind, a liquidation of 40 NVDA ended with a short of 80, whether the report landed before or after the sync. With equal clocks it stayed at 40.
+- **To do:** in `_post`, ignore a CRE report unless its time is at least a few seconds after the last acknowledgement (`executedAt`). A trial with 10 seconds stopped both cases, and the other contract tests still passed. The margin has to be larger than the clocks can differ, so measure that first. Letting only the relayer's snapshots settle orders is not enough: it misses the report that lands after the sync. Check that the margin also covers the audit's lead "A DON snapshot can mix one node's time with another node's position". Start with a failing test for both cases.
+- **Until then:** keep CRE off for the gateway (`scripts/base-stack.sh sepolia cre-forwarder off`).
