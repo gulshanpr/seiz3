@@ -52,10 +52,11 @@ contract RivalBuyer {
 
 /// @notice Audit finding 02: a dust purchase from the hook puts a buy-back in flight, and the vault used to refuse every
 ///         liquidation until that was confirmed, so the buyer could take the position and its bonus on Morpho instead.
-///         A buy-back no longer holds a liquidation back; a short in flight still does.
+///         A buy-back no longer holds a liquidation back; a bigger short in flight still does (SmallLiquidation.t.sol).
 /// @dev Each test starts with the vault Idle, 40 NVDA of hedged stock on hand and a second borrower under water.
 contract LiquidateDuringBuyBackTest is RemoteBase {
     uint256 internal constant DUST = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
+    uint256 internal constant MIN_UNITS = 62; // the smallest liquidation at CRASH_PX: 0.062 NVDA, $12.12
 
     address internal borrower2 = makeAddr("borrower2");
     RivalBuyer internal rival;
@@ -107,18 +108,17 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
 
     // ─── what still waits ─────────────────────────────────────────────────
 
-    /// @dev One short at a time, or a run of liquidations could leave more than `maxLiquidation` unhedged.
-    function test_liquidate_waitsForAShortInFlight() public {
+    function test_liquidate_waitsForABiggerShortInFlight() public {
         rival.buy(DUST);
-        _liquidateSecond(DUST);
+        _liquidateSecond(1e18);
 
         vm.prank(keeper);
         vm.expectRevert(ISeiz3Vault.HedgePending.selector);
-        vault.liquidate(market, borrower2, DUST);
+        vault.liquidate(market, borrower2, 1e18 - DUST);
 
         _relay();
         _sync();
-        _liquidateSecond(DUST);
+        _liquidateSecond(1e18 - DUST);
     }
 
     function test_sales_waitForABuyBackAndForAShort() public {
@@ -180,7 +180,7 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         uint256 shortFillBps
     ) public {
         sold = bound(sold, 1, 2000) * DUST; // one fill sells at most maxUnhedged
-        seized = bound(seized, 1, 40_000) * DUST;
+        seized = bound(seized, MIN_UNITS, 40_000) * DUST;
         rival.buy(sold);
         _liquidateSecond(seized);
 

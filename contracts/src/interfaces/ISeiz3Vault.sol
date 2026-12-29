@@ -7,7 +7,7 @@ import {MarketParams} from "@morpho-blue/interfaces/IMorpho.sol";
 ///         Additions since the freeze are append-only (new views, events and errors); nothing was renamed.
 interface ISeiz3Vault {
     struct Pending {
-        int64 delta; // signed Core size of the unconfirmed order (negative = more short)
+        int64 delta; // signed Core size of the unconfirmed order (negative = more short); a run of liquidations adds up
         uint64 sentBlock;
         uint64 sentAt;
         uint8 tries;
@@ -84,6 +84,7 @@ interface ISeiz3Vault {
     error BadDex();
     error NotRescuable();
     error NotHook();
+    error TooSmall();
 
     // ─── keeper-facing ────────────────────────────────────────────────────
     function liquidate(MarketParams calldata params, address borrower, uint256 seized) external;

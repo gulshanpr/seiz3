@@ -51,6 +51,8 @@ contract DiscountCaptureTest is RemoteBase {
     uint256 internal constant DISCOUNT = 539.386799e6;
     /// @dev For the wei a deposit and a redemption round away; without it the attacker can't repay its flash loan.
     uint256 internal constant PURSE = 1e6;
+    /// @dev Over the vault's `MIN_LIQUIDATION` at every price used here: 12.60 USDC at 180.
+    uint256 internal constant SMALL = 0.07e18;
 
     address internal whale = makeAddr("whale");
     address internal borrower2 = makeAddr("borrower2");
@@ -98,7 +100,7 @@ contract DiscountCaptureTest is RemoteBase {
         public
     {
         _setPrice(bound(px, 180e3, 213e3) * 1e3); // on HyperCore's price grid; both borrowers stay liquidatable
-        _liquidate(bound(earlier, 0.001e18, 80e18));
+        _liquidate(bound(earlier, SMALL, 80e18));
         _relay();
         _sync();
         _wait(bound(age, 1, 2 days));
@@ -108,7 +110,7 @@ contract DiscountCaptureTest is RemoteBase {
         FlashLoanLiquidator attacker = new FlashLoanLiquidator(morpho, vault);
         usdc.mint(address(attacker), PURSE);
         loan = bound(loan, 1e6, usdc.balanceOf(address(morpho)));
-        attacker.run(market, borrower2, bound(seized, 0.001e18, 80e18), loan);
+        attacker.run(market, borrower2, bound(seized, SMALL, 80e18), loan);
 
         assertGt(vault.lockedGain(), locked, "the liquidation earned a discount");
         assertApproxEqAbs(vault.totalAssets(), assets, 2, "which didn't move the share price");
@@ -159,9 +161,9 @@ contract DiscountCaptureTest is RemoteBase {
         }
     }
 
-    /// Anyone can make the vault take a tiny liquidation. If that restarted the clock, a quarter of the first discount
+    /// Anyone can make the vault take a small liquidation. If that restarted the clock, a quarter of the first discount
     /// (135 USDC) would still be locked at the end of its day.
-    function test_dustLiquidation_doesNotHoldTheDiscountBack() public {
+    function test_smallLiquidation_doesNotHoldTheDiscountBack() public {
         uint256 period = vault.GAIN_VESTING();
         uint256 end = vm.getBlockTimestamp() + period;
         _liquidate(SEIZE);
@@ -171,9 +173,9 @@ contract DiscountCaptureTest is RemoteBase {
         assertApproxEqAbs(vault.lockedGain(), DISCOUNT / 2, 1);
 
         vm.prank(whale);
-        vault.liquidate(market, borrower2, 0.001e18);
+        vault.liquidate(market, borrower2, SMALL);
         _wait(end - vm.getBlockTimestamp());
-        assertLt(vault.lockedGain(), 0.02e6, "about a cent, for two more seconds");
+        assertLt(vault.lockedGain(), 1e6, "under a dollar, for less than three more minutes");
     }
 
     /// The price of vesting: whoever leaves early leaves its part of the locked discount to the LPs who stay.

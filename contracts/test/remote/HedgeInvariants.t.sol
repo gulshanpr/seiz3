@@ -7,6 +7,8 @@ import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {RiskParams} from "../../src/RiskParams.sol";
+import {Units} from "../../src/libs/Units.sol";
+import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
 import {DeployHelpers} from "../../script/DeployHelpers.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
@@ -15,11 +17,11 @@ import {RemoteBase} from "./RemoteBase.sol";
 /// @dev The test is its own handler: the fuzzer calls `doLiquidate`, `doBuy`, `doUnwind`, `doRelay` and `doSync`.
 contract HedgeInvariantsTest is RemoteBase {
     uint256 internal constant UNIT = 1e15; // one Core size unit, 0.001 NVDA
-    uint256 internal constant MAX_SEIZE = 10_000; // units per liquidation, five times maxUnhedged
+    uint256 internal constant MAX_SEIZE = 10_000; // units per liquidation, five times maxUnhedged; also the vault's cap
 
     address internal whale = makeAddr("whale"); // a position large enough to stay liquidatable for a whole run
     address internal buyer = makeAddr("buyer");
-    bool internal heldBackWithoutAShort; // `liquidate` reverted HedgePending with no short in flight
+    bool internal heldBackByNothingBigger; // `liquidate` reverted HedgePending with no bigger short in flight
 
     function setUp() public override {
         super.setUp();
@@ -33,6 +35,7 @@ contract HedgeInvariantsTest is RemoteBase {
         // the pool stays at $217, over the hook's ask; the wider band lets unwinds sell there too
         RiskParams.Params memory p = DeployHelpers.defaultRisk();
         p.oracleBandBps = 2000;
+        p.maxLiquidation = Units.value(MAX_SEIZE * UNIT, CRASH_PX);
         _setRisk(p);
         vm.prank(owner);
         risk.setMarketOpen(true); // the short unwind cooldown
@@ -50,11 +53,13 @@ contract HedgeInvariantsTest is RemoteBase {
     // ─── actions ──────────────────────────────────────────────────────────
 
     function doLiquidate(uint256 units) external {
-        (int64 pending,) = _pending();
+        units = bound(units, 1, MAX_SEIZE);
+        (int64 pending, uint8 tries) = _pending();
+        bool waits = pending < 0 && (tries > 1 || units < _abs(pending)); // a short being retried holds back every one
         vm.prank(keeper);
-        try vault.liquidate(market, whale, bound(units, 1, MAX_SEIZE) * UNIT) {}
+        try vault.liquidate(market, whale, units * UNIT) {}
         catch (bytes memory err) {
-            if (bytes4(err) == ISeiz3Vault.HedgePending.selector && pending >= 0) heldBackWithoutAShort = true;
+            if (bytes4(err) == ISeiz3Vault.HedgePending.selector && !waits) heldBackByNothingBigger = true;
         }
     }
 
@@ -101,25 +106,35 @@ contract HedgeInvariantsTest is RemoteBase {
 
     // ─── what always holds ────────────────────────────────────────────────
 
-    /// @dev Audit finding 02: anyone can start a buy-back, so one must never keep the vault out of a liquidation.
-    function invariant_onlyAShortInFlightHoldsALiquidationBack() public view {
-        assertFalse(heldBackWithoutAShort);
+    /// @dev Audit findings 02 and 05: anyone can start a buy-back or a small liquidation, so neither may keep the vault
+    ///      out of a bigger one.
+    function invariant_onlyABiggerShortHoldsALiquidationBack() public view {
+        assertFalse(heldBackByNothingBigger);
     }
 
-    function invariant_atMostOneBuyBackAndOneShortInFlight() public view {
+    /// @dev Each short is at least as big as all before it together, so a run that starts at the smallest liquidation
+    ///      (62 units) reaches the cap of 10,000 within 8 orders.
+    function invariant_atMostOneBuyBackAndAShortRunInFlight() public view {
         uint256 buyBacks;
         uint256 shorts;
+        uint256 total;
         uint64 n = gateway.actionCount();
         for (uint64 i = gateway.executedNonce() + 1; i <= n; ++i) {
-            if (gateway.orders(i).isBuy) ++buyBacks;
-            else ++shorts;
+            HyperCoreGateway.Order memory o = gateway.orders(i);
+            if (o.isBuy) {
+                ++buyBacks;
+                continue;
+            }
+            assertGe(o.sz, total, "a liquidation never joins bigger shorts");
+            total += o.sz;
+            ++shorts;
         }
         assertLe(buyBacks, 1);
-        assertLe(shorts, 1);
+        assertLe(shorts, 8);
     }
 
-    /// @dev Whatever fills late or not at all, the stock without a short is at most one liquidation plus the drift the
-    ///      vault tolerates.
+    /// @dev Whatever fills late or not at all, and however many liquidations join in, the stock without a short is at most
+    ///      one liquidation at the cap plus the drift the vault tolerates.
     function invariant_unhedgedStockStaysWithinOneLiquidation() public view {
         int64 szi = core.szi(hedge);
         assertLe(szi, 0, "never long");
