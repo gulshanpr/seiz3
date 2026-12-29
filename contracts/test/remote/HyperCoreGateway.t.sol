@@ -225,6 +225,29 @@ contract HyperCoreGatewayTest is Test {
         assertEq(g.lastSnapshot().szi, -1000);
     }
 
+    /// @dev ReceiverTemplate skips its sender check while the forwarder is address(0); the gateway refuses instead.
+    function testFuzz_cre_noForwarderRefusesEveryCaller(address caller) public {
+        vm.prank(owner);
+        g.setForwarderAddress(address(0));
+        HyperCoreGateway.Snapshot memory s = _snap(uint64(block.timestamp), -1000, 0);
+
+        vm.prank(caller);
+        vm.expectRevert(HyperCoreGateway.ForwarderNotSet.selector);
+        g.onReport("", abi.encode(s));
+        assertEq(g.lastSnapshot().observedAt, 0, "nothing posted");
+    }
+
+    function test_cre_noForwarderLeavesTheRelayerOnly() public {
+        vm.prank(owner);
+        g.setForwarderAddress(address(0));
+        vm.prank(forwarder);
+        vm.expectRevert(HyperCoreGateway.ForwarderNotSet.selector);
+        g.onReport("", abi.encode(_snap(uint64(block.timestamp), -1000, 0)));
+
+        _relay(_snap(uint64(block.timestamp), -2000, 0));
+        assertEq(g.lastSnapshot().szi, -2000);
+    }
+
     function test_relayerOff_leavesTheDonOnly() public {
         vm.prank(owner);
         g.setRelayer(address(0));

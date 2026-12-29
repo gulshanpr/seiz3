@@ -3,6 +3,7 @@ pragma solidity ^0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
+import {DeployHelpers} from "../../script/DeployHelpers.sol";
 import {CreReport, IKeystoneForwarder} from "../utils/CreReport.sol";
 import {SimulationForwarder} from "../utils/SimulationForwarder.sol";
 
@@ -18,7 +19,6 @@ contract SimulationForwarderForkTest is Test {
     address internal constant SIM_FORWARDER = 0x82300bd7c3958625581cc2F77bC6464dcEcDF3e5;
     uint32 internal constant PERP_INDEX = 650_002; // testnet xyz:NVDA, as on the live stack
     uint32 internal constant DEX = 65;
-    bytes2 internal constant REPORT_ID = 0x0001; // the one CreReport.encode writes
 
     address internal owner = makeAddr("owner");
     address internal stranger = makeAddr("stranger");
@@ -43,7 +43,7 @@ contract SimulationForwarderForkTest is Test {
         bytes32 executionId = keccak256("a stranger's report");
 
         vm.expectEmit(SIM_FORWARDER);
-        emit SimulationForwarder.ReportProcessed(address(gateway), executionId, REPORT_ID, true);
+        emit SimulationForwarder.ReportProcessed(address(gateway), executionId, CreReport.REPORT_ID, true);
         vm.prank(stranger);
         IKeystoneForwarder(SIM_FORWARDER).report(address(gateway), _raw(executionId, s), "", new bytes[](0));
 
@@ -55,7 +55,23 @@ contract SimulationForwarderForkTest is Test {
         bytes32 executionId = keccak256("a refused report");
 
         vm.expectEmit(SIM_FORWARDER);
-        emit SimulationForwarder.ReportProcessed(address(gateway), executionId, REPORT_ID, false);
+        emit SimulationForwarder.ReportProcessed(address(gateway), executionId, CreReport.REPORT_ID, false);
+        vm.prank(stranger);
+        IKeystoneForwarder(SIM_FORWARDER).report(address(gateway), _raw(executionId, _snapshot()), "", new bytes[](0));
+
+        assertEq(gateway.lastSnapshot().observedAt, 0, "nothing posted");
+    }
+
+    /// @dev The fix, against the real forwarder: DeployRemote.s.sol with no CRE_* variable set, on Base Sepolia.
+    function test_deployDefaultRefusesAStrangersReport() public {
+        address forwarder =
+            DeployHelpers.creForwarder({explicitForwarder: address(0), production: false, simulation: false});
+        assertEq(forwarder.code.length, 0, "CRE_OFF is no contract on Base Sepolia");
+        HyperCoreGateway gateway = _gatewayTrusting(forwarder);
+        bytes32 executionId = keccak256("a stranger's report, after the fix");
+
+        vm.expectEmit(SIM_FORWARDER);
+        emit SimulationForwarder.ReportProcessed(address(gateway), executionId, CreReport.REPORT_ID, false);
         vm.prank(stranger);
         IKeystoneForwarder(SIM_FORWARDER).report(address(gateway), _raw(executionId, _snapshot()), "", new bytes[](0));
 
