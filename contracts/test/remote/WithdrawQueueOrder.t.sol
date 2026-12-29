@@ -4,6 +4,7 @@ pragma solidity ^0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
+import {WithdrawQueueLib} from "../../src/libs/WithdrawQueueLib.sol";
 import {Seiz3VaultRemote} from "../../src/remote/Seiz3VaultRemote.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
@@ -155,6 +156,22 @@ contract WithdrawQueueOrderTest is RemoteBase {
         assertEq(vault.queued(lp), 50 * part);
         assertApproxEqAbs(_claim(lp), WORTH * 50 / 150, ROUNDING);
         assertEq(vault.queued(lp), 0);
+    }
+
+    /// A claim stops after a hundred requests. If those are worth nothing together it has nothing to pay and reverts, so
+    /// the next one starts at the same hundred: what the LP queued behind them is locked.
+    function test_requestsWorthNothing_lockTheOneBehindThem() public {
+        _requestAll(lp);
+        for (uint256 i; i < WithdrawQueueLib.MAX_PER_CLAIM; ++i) {
+            _request(late, 1);
+        }
+        _requestAll(late);
+        _cashComesIn(ON_CORE); // enough for both
+
+        assertEq(_claimIfAny(late), 0);
+        assertApproxEqAbs(vault.previewRedeem(vault.queued(late)), WORTH, ROUNDING, "all it owns, with no way out");
+        _claim(lp);
+        assertEq(_claimIfAny(late), 0, "with nobody in front of it either");
     }
 
     // ─── the way around the queue ─────────────────────────────────────────
