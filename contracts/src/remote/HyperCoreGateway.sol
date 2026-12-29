@@ -23,8 +23,8 @@ import {ReceiverTemplate} from "../cre/ReceiverTemplate.sol";
 ///         A snapshot older than `maxStateAge` makes every read revert, like a failed precompile read, so the vault
 ///         fails closed (no liquidations, no share pricing) instead of acting on stale HyperCore state.
 ///
-///         `settled()`: every order has been acknowledged, so the last snapshot already shows its fill (or its
-///         rejection). The vault's `syncHedge` waits for it instead of guessing an order delay.
+///         `settled()`: the last snapshot was stored with the acknowledgement of every order or after it, so it already
+///         shows each fill (or rejection). The vault's `syncHedge` waits for it instead of guessing an order delay.
 /// @dev One vault (`account`), one perp. Reads for any other user return an empty account, like HyperCore does for an
 ///      address it has never seen. Report wire format: `abi.encode(Snapshot)`.
 contract HyperCoreGateway is ReceiverTemplate {
@@ -41,7 +41,7 @@ contract HyperCoreGateway is ReceiverTemplate {
         uint64 markPx; // raw perp px
         uint32 leverage;
         bool exists; // the hedge account exists on HyperCore
-        uint64 executedNonce; // relayer only: every order up to this nonce has been sent to HyperCore
+        uint64 executedNonce; // every order up to this nonce was sent to HyperCore first (only the relayer's counts)
     }
 
     /// @notice One vault order, as CoreWriter's limit-order action would carry it.
@@ -171,11 +171,13 @@ contract HyperCoreGateway is ReceiverTemplate {
     }
 
     /// @dev The newest observation wins; an older one is ignored rather than reverting, so the two sources can't fail
-    ///      each other's transactions. An acknowledgement always counts: the relayer took its snapshot after sending
-    ///      the orders, and any newer snapshot was taken later still.
+    ///      each other's transactions. `observedAt` is in whole seconds, so an observation from before an order and one
+    ///      from after its fill can carry the same time: there the one that acknowledges the order wins.
+    ///      An acknowledgement always counts, but one whose snapshot is ignored settles nothing by itself (`settled`).
     function _post(Snapshot memory s, bool fromRelayer) internal {
         if (s.observedAt > block.timestamp + MAX_CLOCK_SKEW) revert ReportFromFuture(s.observedAt);
-        if (fromRelayer && s.executedNonce > executedNonce) {
+        bool acknowledges = fromRelayer && s.executedNonce > executedNonce;
+        if (acknowledges) {
             if (s.executedNonce > actionCount) revert BadAck(s.executedNonce, actionCount);
             executedNonce = s.executedNonce;
             executedAt = s.observedAt;
@@ -183,7 +185,7 @@ contract HyperCoreGateway is ReceiverTemplate {
         }
 
         uint64 latest = _last.observedAt;
-        if (s.observedAt <= latest) {
+        if (s.observedAt < latest || (s.observedAt == latest && !acknowledges)) {
             emit SnapshotIgnored(msg.sender, s.observedAt, latest);
             return;
         }
@@ -194,9 +196,11 @@ contract HyperCoreGateway is ReceiverTemplate {
 
     // ═══ reads (the vault's precompiles) ═══════════════════════════════════
 
-    /// @notice Every order acknowledged: the last snapshot was taken after HyperCore saw each one.
+    /// @notice Every order acknowledged, and the last snapshot was taken after HyperCore saw each one.
+    /// @dev Goes by the acknowledgements the last snapshot was stored with, not by its time: a snapshot kept from
+    ///      before an acknowledgement may show the position from before the order, whatever its clock says.
     function settled() public view returns (bool) {
-        return executedNonce == actionCount && _last.observedAt >= executedAt;
+        return _last.executedNonce == actionCount;
     }
 
     /// @notice True while the last snapshot is within `maxStateAge`.
