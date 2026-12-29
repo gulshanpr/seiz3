@@ -5,11 +5,16 @@ import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {DeployHelpers} from "../../script/DeployHelpers.sol";
 import {ForgedSnapshotBase} from "./UnauthenticatedForwarder.t.sol";
 
-/// @notice Audit finding 18 (.solidity-auditor/runs/20261223-030250/full-report.md): RiskParams takes a market report
-///         from anyone who calls the forwarder it trusts, and its feed is on from the deploy. Through Chainlink's
-///         simulation forwarder, which checks no signature, a stranger sets the liquidation cap and the market flag.
+/// @notice Audit finding 18 (.solidity-auditor/runs/20261223-030250/full-report.md): RiskParams took a market report from
+///         anyone who called the forwarder it trusts, and its feed was on from the deploy. Through Chainlink's simulation
+///         forwarder, which checks no signature, a stranger stopped every liquidation and set the market flag, even
+///         after the owner had taken the forwarder away. Now the feed is off until the owner turns it on, and a report
+///         counts only while the forwarder that delivered it is still trusted.
 /// @dev Sizes, prices and waits come from the setup (`RemoteBase`), `RiskParams` and the hook's settings.
 abstract contract MarketReportBase is ForgedSnapshotBase {
+    /// @dev How old a report may get once the owner turns the feed on: five one-minute cron runs.
+    uint32 internal constant FEED_AGE = 300;
+
     /// @dev A stranger's market report through the simulation forwarder, observed now.
     function _strangerReports(bool open, uint256 capacity) internal {
         bytes memory report = abi.encode(open, capacity, uint64(vm.getBlockTimestamp()));
@@ -47,7 +52,8 @@ abstract contract MarketReportBase is ForgedSnapshotBase {
     }
 }
 
-/// @notice The stack as it was deployed on Base Sepolia: RiskParams trusts the simulation forwarder.
+/// @notice The stack as it is on Base Sepolia until the owner runs `scripts/base-stack.sh sepolia cre-forwarder off`:
+///         RiskParams trusts the simulation forwarder, so a stranger's reports are stored.
 contract OpenMarketReportsTest is MarketReportBase {
     function _trustedForwarder() internal pure override returns (address) {
         return SIM_FORWARDER;
@@ -58,54 +64,68 @@ contract OpenMarketReportsTest is MarketReportBase {
         _setPrice(CRASH_PX);
     }
 
-    function test_strangerStopsEveryLiquidation() public {
-        assertGt(risk.maxReportAge(), 0, "the feed is on from the deploy");
-        _assertLiquidates();
+    function test_strangerCannotStopLiquidations() public {
+        assertEq(risk.maxReportAge(), 0, "the feed is off from the deploy");
 
         _strangerReports({open: false, capacity: 0});
-        _assertNothingLiquidates();
+        _assertStored(false, 0);
+        _assertLiquidates();
 
-        // one report is enough: once it is too old, the vault waits for a next one that never comes
-        _wait(uint256(risk.maxReportAge()) + 1);
-        _assertNothingLiquidates();
+        _wait(uint256(FEED_AGE) + 1);
+        _assertLiquidates();
     }
 
-    function test_strangerOverridesTheMarketFlag() public {
+    function test_strangerCannotSetTheMarketFlag() public {
         assertFalse(risk.marketOpen(), "after the bell, says the owner");
         (, uint256 askClosed, uint24 feeClosed,) = hook.quote();
         uint32 cooldownClosed = risk.cooldown();
 
-        _strangerReports({open: true, capacity: type(uint256).max});
+        _strangerReports({open: true, capacity: type(uint128).max});
 
-        assertTrue(risk.marketOpen(), "open, says a stranger");
+        _assertStored(true, type(uint128).max);
+        assertFalse(risk.marketOpen(), "still after the bell");
         (, uint256 ask, uint24 fee,) = hook.quote();
-        assertLt(ask, askClosed, "the hook sells the vault's stock at the open-market spread");
-        assertLt(fee, feeClosed);
-        assertLt(risk.cooldown(), cooldownClosed, "and the vault unwinds at the open-market pace");
+        assertEq(ask, askClosed, "the hook keeps the after-hours spread");
+        assertEq(fee, feeClosed);
+        assertEq(risk.cooldown(), cooldownClosed, "and the vault its after-hours pace");
     }
 
-    /// The report's Option A alone: the owner takes the forwarder away, and the stranger's last report stays in force.
-    function test_takingTheForwarderAwayDoesNotEndIt() public {
+    /// The report's Option A, with the feed on: taking the forwarder away now ends the attack.
+    function test_takingTheForwarderAwayEndsIt() public {
+        _setFeed(FEED_AGE);
         _strangerReports({open: false, capacity: 0});
+        _assertNothingLiquidates(); // why the feed must not be on with this forwarder
 
         _trust(DeployHelpers.CRE_OFF);
-        _assertNothingLiquidates();
-
-        _wait(uint256(risk.maxReportAge()) + 1);
-        _assertNothingLiquidates();
-    }
-
-    /// The feed is off, as on the live stack, but reports are stored all the same. When the owner turns it on with a
-    /// forwarder that does check signatures, the stranger's report is what it starts with.
-    function test_reportStoredWhileTheFeedIsOff_takesOverWhenItGoesOn() public {
-        uint32 age = risk.maxReportAge();
-        _setFeed(0);
-        _strangerReports({open: false, capacity: 0});
         _assertLiquidates();
 
+        _wait(uint256(FEED_AGE) + 1);
+        _assertLiquidates();
+    }
+
+    /// The feed is off, but reports are stored all the same. When the owner turns it on with a forwarder that does check
+    /// signatures, the stranger's report doesn't come back.
+    function test_reportStoredWhileTheFeedIsOff_doesNotCountWhenItGoesOn() public {
+        _strangerReports({open: false, capacity: 0});
+
         _trust(DeployHelpers.BASE_SEPOLIA_FORWARDER);
-        _setFeed(age);
-        _assertNothingLiquidates();
+        _setFeed(FEED_AGE);
+        _assertLiquidates();
+
+        // the owner's caps apply until that forwarder reports
+        _nextBlock(1);
+        uint256 capacity = risk.params().maxLiquidation - 1;
+        vm.prank(DeployHelpers.BASE_SEPOLIA_FORWARDER);
+        risk.onReport("", abi.encode(true, capacity, uint64(vm.getBlockTimestamp())));
+        assertEq(risk.get().maxLiquidation, capacity);
+        assertTrue(risk.marketOpen());
+    }
+
+    function _assertStored(bool open, uint128 capacity) internal view {
+        (bool storedOpen, uint64 observedAt, uint128 storedCapacity) = risk.lastReport();
+        assertEq(observedAt, vm.getBlockTimestamp(), "the report landed");
+        assertEq(storedOpen, open);
+        assertEq(storedCapacity, capacity);
     }
 }
 
@@ -117,7 +137,7 @@ contract MarketReportsWithNoForwarderTest is MarketReportBase {
 
     function test_strangerChangesNothing() public {
         _setPrice(CRASH_PX);
-        _setFeed(300); // on, so that a report would count
+        _setFeed(FEED_AGE); // so that a report would count
         bool open = risk.marketOpen();
 
         _strangerReports({open: !open, capacity: 0});

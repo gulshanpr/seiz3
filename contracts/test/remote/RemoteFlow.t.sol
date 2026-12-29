@@ -377,6 +377,8 @@ contract RemoteFlowTest is RemoteBase {
     }
 
     function test_riskParams_crePathUnchanged() public {
+        vm.prank(owner);
+        risk.setMaxReportAge(300); // the feed is off until the owner turns it on
         vm.prank(creForwarder);
         risk.onReport("", abi.encode(true, uint256(1_000e6), uint64(block.timestamp)));
         assertTrue(risk.marketOpen());

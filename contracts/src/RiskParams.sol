@@ -7,10 +7,11 @@ import {ReceiverTemplate} from "./cre/ReceiverTemplate.sol";
 ///         Also the consumer of the Chainlink CRE workflow (packages/cre), which reports the two facts the vault
 ///         can't read on-chain: whether the US stock market is open (Data Streams `marketStatus`) and how much
 ///         NVDA HyperCore's xyz book can absorb (`hedgeCapacity`, from Hyperliquid's l2Book).
-/// @dev The report takes over from the owner's values once the first one lands. While it is fresh, `get()` lowers
-///      `maxLiquidation` to the hedge capacity and `marketOpen()` is the reported status; the vault and hook already
-///      read both, so they need no change. A report older than `maxReportAge` fails closed: no liquidations, and
-///      after-hours pricing. `maxReportAge = 0` turns the feed off and the owner's values apply again.
+/// @dev The feed is off (`maxReportAge` 0) and the owner's values apply until the owner turns it on. The report then
+///      takes over once the first one lands. While it is fresh, `get()` lowers `maxLiquidation` to the hedge capacity and
+///      `marketOpen()` is the reported status; the vault and hook already read both, so they need no change. A report
+///      older than `maxReportAge` fails closed: no liquidations, and after-hours pricing. It counts only while the
+///      forwarder that delivered it is still the one trusted: with a new one, the owner's values apply until it reports.
 contract RiskParams is ReceiverTemplate {
     struct Params {
         uint256 maxLiquidation; // max seized notional per liquidation plus the shorts still in flight, USDC 6 dec
@@ -43,8 +44,9 @@ contract RiskParams is ReceiverTemplate {
 
     Params internal _p;
     MarketReport public lastReport;
-    uint32 public maxReportAge = 300; // five one-minute cron runs
-    bool internal _ownerMarketOpen; // demo flag, until the first CRE report
+    uint32 public maxReportAge; // 0: the feed is off
+    bool internal _ownerMarketOpen; // applies while the feed is off or has no report that counts
+    address internal _reportForwarder; // delivered `lastReport`
 
     event ParamsSet(Params p);
     event MarketOpenSet(bool open);
@@ -92,6 +94,8 @@ contract RiskParams is ReceiverTemplate {
         emit MarketOpenSet(open);
     }
 
+    /// @notice Turn the feed on, with how old a report may get in seconds, or off with 0. Set the forwarder first: one that
+    ///         checks no signature, such as Chainlink's simulation forwarder, lets anyone set the cap and the market flag.
     function setMaxReportAge(uint32 age) external onlyOwner {
         maxReportAge = age;
         emit MaxReportAgeSet(age);
@@ -102,6 +106,8 @@ contract RiskParams is ReceiverTemplate {
     }
 
     /// @dev Reports arrive in observation order; a replayed or delayed one is rejected rather than rolling state back.
+    ///      That holds across a change of forwarder and while the feed is off, so reports are stored then too: Chainlink's
+    ///      forwarder lets anyone resend a report that reverted.
     ///      `ReceiverTemplate` lets every caller through while the forwarder is address(0); here, as in HyperCoreGateway,
     ///      that refuses every report instead.
     function _processReport(bytes calldata data) internal override {
@@ -111,14 +117,16 @@ contract RiskParams is ReceiverTemplate {
         if (observedAt > block.timestamp + MAX_CLOCK_SKEW) revert ReportFromFuture();
         uint128 cap = capacity > type(uint128).max ? type(uint128).max : uint128(capacity);
         lastReport = MarketReport(open, observedAt, cap);
+        _reportForwarder = msg.sender;
         emit MarketReported(open, capacity, observedAt);
     }
 
-    /// @dev live: the feed is on and has reported. fresh: the last report is within `maxReportAge`.
+    /// @dev live: the feed is on and has reported, through the forwarder trusted now. fresh: the last report is within
+    ///      `maxReportAge`.
     function _report() internal view returns (bool live, bool fresh, MarketReport memory r) {
         r = lastReport;
         uint256 age = maxReportAge;
-        live = age != 0 && r.observedAt != 0;
+        live = age != 0 && r.observedAt != 0 && _reportForwarder == this.getForwarderAddress();
         fresh = live && block.timestamp <= uint256(r.observedAt) + age;
     }
 
