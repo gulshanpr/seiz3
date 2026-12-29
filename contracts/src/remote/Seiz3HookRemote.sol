@@ -212,7 +212,16 @@ contract Seiz3HookRemote is IHooks, Ownable {
     // ═══ hooks ═════════════════════════════════════════════════════════════
 
     /// @dev Only the vault's own pool may use this hook. Its id covers both tokens, the dynamic fee and tick spacing.
-    function beforeInitialize(address, PoolKey calldata key, uint160) external view onlyPoolManager returns (bytes4) {
+    ///      Only the owner may create it: whoever does picks its first price, and the liquidity added next is worth
+    ///      taking when that price is wrong. `sender` is the PoolManager's caller, so the owner calls it directly: a
+    ///      router or a PoolSeeder in between is refused, whoever is behind it.
+    function beforeInitialize(address sender, PoolKey calldata key, uint160)
+        external
+        view
+        onlyPoolManager
+        returns (bytes4)
+    {
+        if (sender != owner()) revert OwnableUnauthorizedAccount(sender);
         if (address(vault) == address(0)) revert VaultNotSet();
         if (PoolId.unwrap(key.toId()) != PoolId.unwrap(poolId)) revert WrongPool();
         return IHooks.beforeInitialize.selector;

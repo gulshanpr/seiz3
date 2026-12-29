@@ -140,10 +140,16 @@ abstract contract SeedPoolPriceBase is RemoteBase {
 
     // ─── the attacker ─────────────────────────────────────────────────────
 
-    /// @dev Creating a pool is open to everyone, and so is choosing its first price.
+    /// @dev Creating market A's pool is open to everyone, and so is choosing its first price. Only the hook's owner
+    ///      creates the vault's pool (audit finding 13), but until it is seeded a stranger moves its price for free
+    ///      (`testFuzz_strangerMovesAnEmptyPoolForFree`), which leaves it the same as if they had created it there.
     function _createPoolAt(uint256 price) internal {
-        vm.prank(attacker);
-        pm.initialize(pool, UnwindLib.sqrtPriceAt(price, nvdax0));
+        _createPoolAtSqrt(UnwindLib.sqrtPriceAt(price, nvdax0));
+    }
+
+    function _createPoolAtSqrt(uint160 sqrtPriceX96) internal {
+        vm.prank(_thin() ? attacker : owner);
+        pm.initialize(pool, sqrtPriceX96);
     }
 
     /// @dev Trade the pool to `price` through the public router. Returns what the attacker gained, with NVDAx counted
@@ -280,7 +286,7 @@ abstract contract SeedPoolPriceBase is RemoteBase {
         _use(s);
         uint160 oracleSqrtPriceX96 = UnwindLib.sqrtPriceAt(oraclePx, nvdax0);
         vm.prank(owner);
-        seeder.initialize(pool, oracleSqrtPriceX96);
+        pm.initialize(pool, oracleSqrtPriceX96);
         assertEq(_tradeTo(10 * oraclePx), 0, "no liquidity: the move is free");
         _takesMostOfTheSeedOnlyBeforeTheFix();
     }
@@ -307,8 +313,7 @@ abstract contract SeedPoolPriceBase is RemoteBase {
     /// @dev Any first price at all, down to the ends of the pool's range.
     function testFuzz_noFirstPriceIsWorthSetting(Setup memory s, uint160 sqrtPriceX96) public {
         _use(s);
-        vm.prank(attacker);
-        pm.initialize(pool, uint160(bound(sqrtPriceX96, TickMath.MIN_SQRT_PRICE, TickMath.MAX_SQRT_PRICE - 1)));
+        _createPoolAtSqrt(uint160(bound(sqrtPriceX96, TickMath.MIN_SQRT_PRICE, TickMath.MAX_SQRT_PRICE - 1)));
         _seedsInsideTheBandOnly();
     }
 

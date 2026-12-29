@@ -24,9 +24,9 @@ import {DeployHelpers} from "./DeployHelpers.sol";
 /// deployment file (DeployRemote.s.sol writes one), THIN=true seeds market A's separate pool instead of the vault's.
 /// The deployer must hold USDC_AMOUNT USDC; NVDAx is minted if the deployer owns MockNVDAx.
 ///
-/// PRICE_USD6 is the price to trust, HyperCore's oracle. The pool's own price isn't one: anyone can create the pool
-/// first, and moving its price is free while it is empty. A pool that is off is moved back before it gets liquidity,
-/// or the script stops.
+/// PRICE_USD6 is the price to trust, HyperCore's oracle. The pool's own price isn't one: moving it is free while the
+/// pool is empty, and anyone can create market A's pool first (the vault's hook lets only its owner). A pool that is off
+/// is moved back before it gets liquidity, or the script stops.
 ///
 ///   NETWORK=base-sepolia THIN=true PRICE_USD6=217000000 \
 ///     forge script script/SeedPool.s.sol --rpc-url $RPC --broadcast --slow
@@ -108,7 +108,8 @@ contract SeedPool is Script {
         uint160 oracleSqrtPriceX96 = UnwindLib.sqrtPriceAt(c.oraclePrice, c.nvdax0);
         (sqrtPriceX96,,,) = poolManager.getSlot0(c.key.toId());
         if (sqrtPriceX96 == 0) {
-            c.seeder.initialize(c.key, oracleSqrtPriceX96);
+            // not through the seeder: the vault's hook lets only its owner, the deployer, create the pool
+            poolManager.initialize(c.key, oracleSqrtPriceX96);
             return oracleSqrtPriceX96;
         }
 
