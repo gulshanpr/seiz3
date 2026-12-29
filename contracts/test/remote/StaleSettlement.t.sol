@@ -57,6 +57,73 @@ contract StaleSettlementTest is RemoteBase {
         _assertHedgedByOneOrder();
     }
 
+    /// Whatever HyperCore's clock said, the short goes out once and the next heartbeat is enough to confirm it.
+    function testFuzz_anyAckTime_sendsTheShortOnce(uint256 behind) public {
+        _acknowledge(uint64(vm.getBlockTimestamp() - bound(behind, 0, gateway.maxStateAge())));
+        _nextBlock(risk.get().orderDelaySec);
+        if (gateway.settled()) _syncByAnyone();
+
+        _post(gateway.executedNonce());
+        _syncByAnyone();
+        _assertHedgedByOneOrder();
+    }
+
+    /// A true retry still works: when HyperCore filled nothing, the acknowledgement in the same second says so.
+    function test_rejectedOrder_isSentAgain() public {
+        core.forcePosition(hedge, 0, 0); // as if HyperCore had turned the order down
+        HyperCoreGateway.Snapshot memory s = _snapshot(1);
+        vm.prank(relayer);
+        gateway.relay(s);
+
+        _nextBlock(risk.get().orderDelaySec);
+        _syncByAnyone();
+        (int64 pending, uint8 tries) = _pending();
+        assertEq(pending, SHORT, "the whole short is on its way again");
+        assertEq(tries, 2);
+
+        _relay();
+        _syncByAnyone();
+        assertEq(core.szi(hedge), SHORT);
+        assertEq(vault.confirmedShort(), SHORT);
+    }
+
+    // ─── the tie goes to an acknowledgement, and only to that ─────────────
+
+    /// The DON's view of the same second, from before the fill, can't undo what the relayer's settled.
+    function test_donReportInTheSameSecond_doesNotReplaceTheAck() public {
+        HyperCoreGateway.Snapshot memory don = gateway.lastSnapshot(); // no position yet
+        _acknowledge(uint64(vm.getBlockTimestamp()));
+
+        vm.expectEmit(address(gateway));
+        emit HyperCoreGateway.SnapshotIgnored(creForwarder, don.observedAt, don.observedAt);
+        vm.prank(creForwarder);
+        gateway.onReport("", abi.encode(don));
+        assertEq(gateway.lastSnapshot().szi, SHORT);
+        assertTrue(gateway.settled());
+    }
+
+    /// The DON never vouches for an order, so its report doesn't win a tie by claiming to.
+    function test_donReportInTheSameSecond_cannotClaimAnAck() public {
+        HyperCoreGateway.Snapshot memory don = _snapshot(1);
+        vm.prank(creForwarder);
+        gateway.onReport("", abi.encode(don));
+        assertEq(gateway.lastSnapshot().szi, 0, "the heartbeat stays");
+        assertEq(gateway.executedNonce(), 0);
+        assertFalse(gateway.settled());
+    }
+
+    /// Repeating an acknowledgement is a heartbeat: it replaces nothing in its own second.
+    function test_repeatedAckInTheSameSecond_isIgnored() public {
+        _acknowledge(uint64(vm.getBlockTimestamp()));
+        HyperCoreGateway.Snapshot memory again = _snapshot(1);
+        again.szi = 0;
+        vm.prank(relayer);
+        gateway.relay(again);
+        assertEq(gateway.lastSnapshot().szi, SHORT);
+    }
+
+    // ─── helpers ──────────────────────────────────────────────────────────
+
     function _syncByAnyone() internal {
         vm.prank(anyone);
         vault.syncHedge();
