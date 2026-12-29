@@ -6,6 +6,7 @@ import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.so
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IMorpho, MarketParams} from "@morpho-blue/interfaces/IMorpho.sol";
 import {IMorphoFlashLoanCallback} from "@morpho-blue/interfaces/IMorphoCallbacks.sol";
+import {LIQUIDATION_CURSOR} from "@morpho-blue/libraries/ConstantsLib.sol";
 
 import {DeployHelpers} from "../../script/DeployHelpers.sol";
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
@@ -47,8 +48,9 @@ contract FlashLoanLiquidator is IMorphoFlashLoanCallback {
 ///         it from the LPs whose USDC paid for the stock: about 480 of 539 USDC in the first two cases here. The
 ///         discount now vests over `GAIN_VESTING`.
 contract DiscountCaptureTest is RemoteBase {
-    /// @dev Morpho's 7.4% bonus on SEIZE at CRASH_PX: 7,817.20 USDC of stock for 7,277.813201.
-    uint256 internal constant DISCOUNT = 539.386799e6;
+    /// @dev Morpho's 7.4% bonus on SEIZE at CRASH_PX: 7,817.20 USDC of stock for 7,277.813201. Less one unit, because
+    ///      Morpho rounds the repayment up.
+    uint256 internal constant DISCOUNT = SEIZE * CRASH_PX / 1e18 * LIQUIDATION_CURSOR * (1 ether - LLTV) / 1e36 - 1;
     /// @dev For the wei a deposit and a redemption round away; without it the attacker can't repay its flash loan.
     uint256 internal constant PURSE = 1e6;
 
@@ -97,8 +99,9 @@ contract DiscountCaptureTest is RemoteBase {
     function testFuzz_flashLoan_takesNothing(uint256 loan, uint256 px, uint256 earlier, uint256 age, uint256 seized)
         public
     {
-        _setPrice(bound(px, 180e3, 213e3) * 1e3); // on HyperCore's price grid; both borrowers stay liquidatable
-        _liquidate(bound(earlier, 0.001e18, 80e18));
+        px = bound(px, 180e3, 213e3) * 1e3; // on HyperCore's price grid; both borrowers stay liquidatable
+        _setPrice(px);
+        _liquidate(bound(earlier, _smallest(px), 80e18));
         _relay();
         _sync();
         _wait(bound(age, 1, 2 days));
@@ -108,7 +111,7 @@ contract DiscountCaptureTest is RemoteBase {
         FlashLoanLiquidator attacker = new FlashLoanLiquidator(morpho, vault);
         usdc.mint(address(attacker), PURSE);
         loan = bound(loan, 1e6, usdc.balanceOf(address(morpho)));
-        attacker.run(market, borrower2, bound(seized, 0.001e18, 80e18), loan);
+        attacker.run(market, borrower2, bound(seized, _smallest(px), 80e18), loan);
 
         assertGt(vault.lockedGain(), locked, "the liquidation earned a discount");
         assertApproxEqAbs(vault.totalAssets(), assets, 2, "which didn't move the share price");
@@ -159,9 +162,9 @@ contract DiscountCaptureTest is RemoteBase {
         }
     }
 
-    /// Anyone can make the vault take a tiny liquidation. If that restarted the clock, a quarter of the first discount
+    /// Anyone can make the vault take a small liquidation. If that restarted the clock, a quarter of the first discount
     /// (135 USDC) would still be locked at the end of its day.
-    function test_dustLiquidation_doesNotHoldTheDiscountBack() public {
+    function test_smallLiquidation_doesNotHoldTheDiscountBack() public {
         uint256 period = vault.GAIN_VESTING();
         uint256 end = vm.getBlockTimestamp() + period;
         _liquidate(SEIZE);
@@ -171,9 +174,9 @@ contract DiscountCaptureTest is RemoteBase {
         assertApproxEqAbs(vault.lockedGain(), DISCOUNT / 2, 1);
 
         vm.prank(whale);
-        vault.liquidate(market, borrower2, 0.001e18);
+        vault.liquidate(market, borrower2, _smallest(CRASH_PX));
         _wait(end - vm.getBlockTimestamp());
-        assertLt(vault.lockedGain(), 0.02e6, "about a cent, for two more seconds");
+        assertLe(vault.lockedGain(), _bonus(_smallest(CRASH_PX), CRASH_PX), "no more than the small one earned");
     }
 
     /// The price of vesting: whoever leaves early leaves its part of the locked discount to the LPs who stay.

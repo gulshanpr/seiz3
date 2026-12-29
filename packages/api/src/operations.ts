@@ -21,8 +21,8 @@ const isStart = (e: ActivityEvent) => e.type === "LiquidationTaken" || e.type ==
  * HedgeSent the vault emits right before it (an Unwound followed by the hook's InventoryFill is a buyer filled from the
  * vault, otherwise a keeper push). Every HedgeSent after that, until it's confirmed, belongs to it too (retries). The
  * order of events matters inside a transaction as well: a contract can sync, buy and liquidate in one. A liquidation
- * doesn't wait for an unwind's buy-back, so the next HedgeConfirmed can settle both: the vault's sync waits for every
- * order. Unwinds sell the vault's stock first in, first out, so each one says whose stock it sold, and each liquidation
+ * doesn't wait for an unwind's buy-back or a smaller liquidation's short, so the next HedgeConfirmed can settle several:
+ * the vault's sync waits for every order. Unwinds sell the vault's stock first in, first out, so each one says whose stock it sold, and each liquidation
  * how much of it is still held. Stock already there before the first scanned block is LIQ-0. Returns the operations
  * oldest first and, for the activity feed, which one each event belongs to.
  */

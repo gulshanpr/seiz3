@@ -66,6 +66,10 @@ contract Seiz3VaultRemote is
     ///         first (50,000 USDC, 2 NVDA every 5 minutes after hours: about 10 hours).
     uint256 public constant GAIN_VESTING = 1 days;
 
+    /// @notice The smallest liquidation the vault takes, USDC 6 dec at the Core oracle price. HyperCore rejects orders
+    ///         under $10, so a smaller one could not be hedged; the rest is room for the price to move on the way there.
+    uint256 public constant MIN_LIQUIDATION = 12e6;
+
     // ─── immutable wiring ─────────────────────────────────────────────────
     IERC20 public immutable usdc; // 6 dec
     IERC20 public immutable nvdax; // 18 dec
@@ -85,7 +89,7 @@ contract Seiz3VaultRemote is
     // ─── position state ───────────────────────────────────────────────────
     uint256 public inventory; // NVDAx held as hedged inventory, 18 dec
     int64 public confirmedShort; // last szi read through the gateway (negative = short)
-    Pending public pendingHedge; // last order sent but not yet seen
+    Pending public pendingHedge; // last order sent but not yet seen, or a run of liquidations' shorts added up
     bytes32 public hedgeId; // current hedge cycle; cloid = keccak(hedgeId, tries)
     uint256 public hedgeNonce;
     uint256 public marginFloat; // USDC (6 dec) on the xyz perp account, refreshed on sync
@@ -317,7 +321,9 @@ contract Seiz3VaultRemote is
         _bookTrade(seizedValue, repaidAssets);
 
         hedgeId = id;
+        int64 inFlight = pendingHedge.delta;
         _sendHedge(-int64(Units.toCoreSize(seized, szDecimals)), corePx, 1, r);
+        if (inFlight < 0) pendingHedge.delta += inFlight; // `_preLiquidate` let it join the shorts already on their way
 
         usdc.forceApprove(address(morpho), repaidAssets);
     }
@@ -573,25 +579,35 @@ contract Seiz3VaultRemote is
 
     // ═══ internals ═════════════════════════════════════════════════════════
 
-    /// @dev The liquidation pre-checks: not paused, no short in flight (so at most one liquidation is unhedged),
-    ///      allow-listed market, hedge account counted, notional ≤ cap, lending oracle within band of the Core oracle,
-    ///      margin for the short after this one.
+    /// @dev The liquidation pre-checks: not paused, no bigger short in flight, allow-listed market, hedge account counted,
+    ///      big enough to hedge, notional ≤ cap, lending oracle within band of the Core oracle, margin for the short
+    ///      after this one.
+    ///      Anyone may call `liquidate`, and the vault pays for the stock. If every short in flight held up the next
+    ///      liquidation, a small one would keep the vault out of a big one and leave that to its caller. So it waits only
+    ///      for shorts bigger than its own: to keep the vault out of a position, someone has to hand it a bigger one, or
+    ///      half the cap, first. Shorts in flight count toward the cap and the margin, so a run of liquidations leaves no
+    ///      more stock unhedged than one may, and it stays short: each is at least as big as all before it together.
+    ///      A short being retried holds up every liquidation: HyperCore didn't fill it, so the vault buys nothing more.
     ///      A buy-back in flight doesn't block: if it did, anyone could buy a little stock from the hook to keep the
     ///      vault out of a liquidation and take it themselves. The margin check allows for a buy-back that never
     ///      fills: `confirmedShort` still counts the short it is closing.
     function _preLiquidate(MarketParams memory mp, uint256 seized) internal returns (uint64 sz, uint64 corePx) {
         if (pauseFlags != 0) revert VaultPaused();
-        if (pendingHedge.delta < 0) revert HedgePending();
+        sz = Units.toCoreSize(seized, szDecimals);
+        Pending memory p = pendingHedge;
+        int64 inFlight = p.delta < 0 ? p.delta : int64(0);
+        if (inFlight != 0 && (p.tries > 1 || sz < _abs(inFlight))) revert HedgePending();
         if (!marketAllowed[mp.id()]) revert MarketNotAllowed();
+        if (sz == 0) revert ZeroSize();
 
         RiskParams.Params memory r = risk.get();
-        sz = Units.toCoreSize(seized, szDecimals);
-        if (sz == 0) revert ZeroSize();
         if (!coreFunded) revert CoreAccountMissing(); // `coreMargin` must be booked before the hedge earns or loses
 
         corePx = _oraclePx();
         uint256 pxUsdc = _corePxUsdc(corePx);
         uint256 notional = Units.value(seized, pxUsdc);
+        if (notional < MIN_LIQUIDATION) revert TooSmall();
+        notional += _shortNotional(inFlight, pxUsdc);
         if (notional > r.maxLiquidation) revert OverCap();
         if (Units.diffBps(Units.morphoPxToUsdc(IOracle(mp.oracle).price()), pxUsdc) > r.oracleBandBps) {
             revert OracleBand();

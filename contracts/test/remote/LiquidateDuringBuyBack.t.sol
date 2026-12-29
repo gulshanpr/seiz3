@@ -52,7 +52,7 @@ contract RivalBuyer {
 
 /// @notice Audit finding 02: a dust purchase from the hook puts a buy-back in flight, and the vault used to refuse every
 ///         liquidation until that was confirmed, so the buyer could take the position and its bonus on Morpho instead.
-///         A buy-back no longer holds a liquidation back; a short in flight still does.
+///         A buy-back no longer holds a liquidation back; a bigger short in flight still does (SmallLiquidation.t.sol).
 /// @dev Each test starts with the vault Idle, 40 NVDA of hedged stock on hand and a second borrower under water.
 contract LiquidateDuringBuyBackTest is RemoteBase {
     uint256 internal constant DUST = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
@@ -78,7 +78,8 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         _liquidateSecond(SEIZE);
         uint256 repaid = idle - usdc.balanceOf(address(vault));
 
-        assertGt(Units.value(SEIZE, CRASH_PX) - repaid, 500e6, "the vault earns the bonus, not the buyer");
+        uint256 earned = Units.value(SEIZE, CRASH_PX) - repaid;
+        assertApproxEqAbs(earned, _bonus(SEIZE, CRASH_PX), 2, "the vault earns the whole bonus, not the buyer");
         assertEq(vault.inventory(), SEIZE - DUST + SEIZE);
         assertEq(_pendingDelta(), -40_000, "the hedge in flight is now the short");
     }
@@ -107,18 +108,17 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
 
     // ─── what still waits ─────────────────────────────────────────────────
 
-    /// @dev One short at a time, or a run of liquidations could leave more than `maxLiquidation` unhedged.
-    function test_liquidate_waitsForAShortInFlight() public {
+    function test_liquidate_waitsForABiggerShortInFlight() public {
         rival.buy(DUST);
-        _liquidateSecond(DUST);
+        _liquidateSecond(1e18);
 
         vm.prank(keeper);
         vm.expectRevert(ISeiz3Vault.HedgePending.selector);
-        vault.liquidate(market, borrower2, DUST);
+        vault.liquidate(market, borrower2, 1e18 - DUST);
 
         _relay();
         _sync();
-        _liquidateSecond(DUST);
+        _liquidateSecond(1e18 - DUST);
     }
 
     function test_sales_waitForABuyBackAndForAShort() public {
@@ -180,7 +180,7 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         uint256 shortFillBps
     ) public {
         sold = bound(sold, 1, 2000) * DUST; // one fill sells at most maxUnhedged
-        seized = bound(seized, 1, 40_000) * DUST;
+        seized = bound(seized, _minUnits(CRASH_PX), 40_000) * DUST;
         rival.buy(sold);
         _liquidateSecond(seized);
 

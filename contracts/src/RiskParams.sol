@@ -13,7 +13,7 @@ import {ReceiverTemplate} from "./cre/ReceiverTemplate.sol";
 ///      after-hours pricing. `maxReportAge = 0` turns the feed off and the owner's values apply again.
 contract RiskParams is ReceiverTemplate {
     struct Params {
-        uint256 maxLiquidation; // max seized notional per liquidation, USDC 6 dec
+        uint256 maxLiquidation; // max seized notional per liquidation plus the shorts still in flight, USDC 6 dec
         uint64 maxUnhedged; // max |inventory + short|, Core size units; also caps unwind chunk
         uint16 leverage; // perp leverage used for margin pre-check
         uint16 marginBufferBps; // extra margin over notional / leverage
