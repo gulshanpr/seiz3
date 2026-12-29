@@ -5,15 +5,16 @@ import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
-import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
-/// @notice Audit finding 7 (.solidity-auditor/runs/20261223-030250/full-report.md): a hook purchase of any size restarts
-///         the cooldown between unwinds, so a buyer of 0.001 NVDA every five minutes keeps the vault from selling.
+/// @notice Audit finding 7 (.solidity-auditor/runs/20261223-030250/full-report.md): a hook purchase of any size used to
+///         restart the cooldown between unwinds, so a buyer of 0.001 NVDA every five minutes kept the vault from selling
+///         for as long as it liked. Now only `unwindStep` starts it.
 /// @dev Each test starts after hours with 40 NVDA of hedged stock, no order in flight, and the pool just over the hook's
 ///      ask, where the bots keep it: the hook sells there and `unwindStep` may sell too.
 contract UnwindCooldownTest is RemoteBase {
     uint256 internal constant DUST = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
+    uint256 internal constant CHUNK = 2e18; // the most one sale can move (maxUnhedged)
 
     address internal buyer = makeAddr("buyer");
     uint256 internal cooldown;
@@ -30,36 +31,49 @@ contract UnwindCooldownTest is RemoteBase {
         usdc.approve(address(swapRouter), type(uint256).max);
     }
 
-    function test_dustPurchase_restartsTheCooldown() public {
-        _wait(cooldown); // nothing sold for five minutes: the vault may unwind
-        _buy(DUST);
-        _relay();
-        _sync();
+    // ─── purchases no longer hold the unwind back ─────────────────────────
 
-        vm.prank(keeper);
-        vm.expectRevert(ISeiz3Vault.Cooldown.selector);
-        vault.unwindStep();
+    function test_unwindStep_rightAfterADustPurchaseSettles() public {
+        _wait(cooldown);
+        _buy(DUST);
+        _settle();
+
+        _unwind();
+        assertEq(vault.inventory(), SEIZE - DUST - CHUNK);
     }
 
-    /// @dev The buyer has no race to win: it buys a second before the cooldown ends, when nobody can unwind yet.
-    function test_dustPurchases_stopTheUnwindForADay() public {
-        uint256 purse = usdc.balanceOf(buyer);
-        uint256 end = vm.getBlockTimestamp() + 1 days;
-        while (vm.getBlockTimestamp() < end) {
-            _buy(DUST);
-            _relay();
-            _sync();
+    /// @dev The buyer that used to stop the unwind: 0.001 NVDA a second before every cooldown ends. The vault sells its
+    ///      40 NVDA as fast as it would alone, a chunk every five minutes and the seconds a buy-back takes.
+    function test_unwind_keepsItsPaceUnderDustPurchases() public {
+        uint256 start = vm.getBlockTimestamp();
+        uint256 steps;
+        while (vault.inventory() != 0) {
+            _unwind();
+            _settle();
+            ++steps;
+            if (vault.inventory() == 0) break;
             _wait(vault.lastUnwindAt() + cooldown - 1 - vm.getBlockTimestamp());
-            vm.prank(keeper);
-            vm.expectRevert(ISeiz3Vault.Cooldown.selector);
-            vault.unwindStep();
+            _buy(DUST);
+            _settle();
         }
 
-        assertGt(vault.inventory(), SEIZE - 0.3e18, "40 NVDA should have been sold in 100 minutes");
-        assertLt(purse - usdc.balanceOf(buyer), 60e6, "for less than 60 USDC, and the buyer keeps the stock");
+        assertEq(steps, 20, "40 NVDA in chunks of 2");
+        assertLt(vm.getBlockTimestamp() - start, 20 * (cooldown + 10), "under two hours");
+        assertEq(core.szi(hedge), 0, "the short is closed");
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
+
+    function _unwind() internal {
+        vm.prank(keeper);
+        vault.unwindStep();
+    }
+
+    /// @dev The relayer fills the buy-back and the keeper confirms it.
+    function _settle() internal {
+        _relay();
+        _sync();
+    }
 
     /// @dev USDC → exactly `nvdaxOut` NVDAx, through the public router.
     function _buy(uint256 nvdaxOut) internal {

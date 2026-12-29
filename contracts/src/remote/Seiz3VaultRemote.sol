@@ -96,7 +96,7 @@ contract Seiz3VaultRemote is
     uint256 public hedgeNonce;
     uint256 public marginFloat; // USDC (6 dec) on the xyz perp account, refreshed on sync
     uint8 public pauseFlags;
-    uint64 public lastUnwindAt;
+    uint64 public lastUnwindAt; // last `unwindStep`; a hook fill doesn't count
     uint32 public marginDepositDex; // kept for ISeiz3Vault: always perpDexIndex
     bool public coreFunded; // set by `activateCore`; until then the hedge account's USDC isn't counted
     uint256 public coreMargin; // USDC (6 dec) on HyperCore that is the operator's, not the LPs'
@@ -404,6 +404,7 @@ contract Seiz3VaultRemote is
         if (inv == 0) revert NoInventory();
         RiskParams.Params memory r = risk.get();
         if (block.timestamp < uint256(lastUnwindAt) + risk.cooldown()) revert Cooldown();
+        lastUnwindAt = uint64(block.timestamp);
 
         uint64 corePx = _oraclePx();
         uint256 pxUsdc = _corePxUsdc(corePx);
@@ -428,8 +429,11 @@ contract Seiz3VaultRemote is
 
     /// @notice The pool's hook sold `sold` NVDAx to a buyer at its ask (`Seiz3HookRemote.beforeSwap`) and has paid
     ///         `usdcIn` USDC to the vault. Send the stock to the PoolManager and queue the matching reduce-only buy.
-    /// @dev The same rules as `unwindStep`, which the hook checks first; re-checked here because the stock is ours.
-    ///      Only the hook named in `poolKey` may call it, and only at or above the Core oracle price.
+    /// @dev The same rules as `unwindStep` except the cooldown. The hook checks them first; they are re-checked here
+    ///      because the stock is ours. Only the hook named in `poolKey` may call it, and only at or above the Core
+    ///      oracle price.
+    ///      The cooldown paces the vault's own sells into the pool. A fill neither waits for it nor restarts it: if it
+    ///      did, a buyer of one size unit every few minutes would keep `unwindStep` from ever running.
     function onHookFill(uint256 sold, uint256 usdcIn) external nonReentrant {
         if (msg.sender != address(poolKey.hooks)) revert NotHook();
         if (pauseFlags & PAUSE_OWNER != 0) revert VaultPaused();
@@ -633,8 +637,8 @@ contract Seiz3VaultRemote is
         emit HedgeSent(delta, wirePx, isBuy, tries, cloid);
     }
 
-    /// @dev After stock left the vault for `usdcIn` (push or hook fill): book it, restart the cooldown, and buy back the
-    ///      part of the short the remaining stock no longer needs.
+    /// @dev After stock left the vault for `usdcIn` (push or hook fill): book it, and buy back the part of the short the
+    ///      remaining stock no longer needs.
     function _afterSale(
         uint256 inv,
         uint256 sold,
@@ -644,7 +648,6 @@ contract Seiz3VaultRemote is
         RiskParams.Params memory r
     ) internal {
         inventory = inv - sold;
-        lastUnwindAt = uint64(block.timestamp);
         confirmedShort = actual;
         _bookTrade(usdcIn, Units.value(sold, _corePxUsdc(corePx)));
 
