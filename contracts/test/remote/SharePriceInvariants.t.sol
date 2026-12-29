@@ -25,7 +25,7 @@ contract SharePriceInvariantsTest is RemoteBase {
     bytes4 internal raisedBy; // the last call that raised the share price
     bytes4 internal loweredBy; // and the last one that lowered it with a gain still locked
 
-    function setUp() public override {
+    function setUp() public virtual override {
         super.setUp();
         _addLiquidity(_poolDepth(), 3000, "wide"); // the pool can trade at every price these runs reach
         _deposit(whale, LP_DEPOSIT);
@@ -179,7 +179,7 @@ contract SharePriceInvariantsTest is RemoteBase {
     }
 
     /// @dev However a run ends, nothing stays locked: a day later all of it is in the share price.
-    function afterInvariant() public {
+    function afterInvariant() public virtual {
         _wait(vault.GAIN_VESTING());
         assertEq(vault.lockedGain(), 0);
     }
