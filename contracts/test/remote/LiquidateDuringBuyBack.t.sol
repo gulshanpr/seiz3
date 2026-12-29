@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {MarketParams} from "@morpho-blue/interfaces/IMorpho.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
-import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {Units} from "../../src/libs/Units.sol";
 import {Seiz3VaultRemote} from "../../src/remote/Seiz3VaultRemote.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
-/// @notice The attacker: a buyer on the vault's pool who also liquidates on Morpho for itself.
+/// @notice The attacker: a buyer who wants a buy-back in flight whenever the vault might liquidate.
 contract RivalBuyer {
     Seiz3VaultRemote internal immutable vault;
     PoolSwapTest internal immutable router;
@@ -25,7 +23,6 @@ contract RivalBuyer {
         key = key_;
         zeroForOne = !vault_.nvdaxIsCurrency0();
         vault_.usdc().approve(address(router_), type(uint256).max);
-        vault_.usdc().approve(address(vault_.morpho()), type(uint256).max);
     }
 
     /// @notice Buy exactly `nvdaxOut` on the vault's pool.
@@ -42,23 +39,16 @@ contract RivalBuyer {
         );
     }
 
-    /// @notice Confirm the last buy-back and queue the next one, in one transaction.
+    /// @notice Confirm the last buy-back and start the next one in one transaction, so no block shows the vault Idle.
     function syncAndBuy(uint256 nvdaxOut) external {
         vault.syncHedge();
         buy(nvdaxOut);
     }
-
-    /// @notice Take the position the vault wanted, straight from Morpho.
-    function liquidate(MarketParams calldata market, address borrower, uint256 seized)
-        external
-        returns (uint256 repaid)
-    {
-        (, repaid) = vault.morpho().liquidate(market, borrower, seized, 0, "");
-    }
 }
 
-/// @notice Audit finding 02: every pending hedge blocks the vault's next liquidation, and anyone can make one pending
-///         by buying a dust amount of the vault's stock through the pool's hook.
+/// @notice Audit finding 02: a dust purchase from the hook puts a buy-back in flight, and the vault used to refuse every
+///         liquidation until that was confirmed, so the buyer could take the position and its bonus on Morpho instead.
+///         A buy-back no longer holds a liquidation back; a short in flight still does.
 /// @dev Each test starts with the vault Idle, 40 NVDA of hedged stock on hand and a second borrower under water.
 contract LiquidateDuringBuyBackTest is RemoteBase {
     uint256 internal constant DUST = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
@@ -74,58 +64,51 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         _takeAndHedge();
     }
 
-    // ─── proof of concept: these pass on the vulnerable vault ─────────────
+    // ─── the attack no longer keeps the vault out ─────────────────────────
 
-    function test_poc_dustPurchaseBlocksTheLiquidationAndTheBuyerTakesTheBonus() public {
-        // control: with nothing pending, the vault can take this position
-        uint256 clean = vm.snapshotState();
-        _liquidateSecond();
-        vm.revertToState(clean);
-
-        uint256 spent = usdc.balanceOf(address(rival));
+    function test_liquidate_rightAfterADustPurchase() public {
         rival.buy(DUST);
-        spent -= usdc.balanceOf(address(rival));
-        assertEq(nvdax.balanceOf(address(rival)), DUST);
-        assertLt(spent, 0.2e6, "the block costs under 20 cents, and the buyer keeps the stock it paid for");
-        (int64 delta,) = _pending();
-        assertEq(delta, 1, "a buy-back of one size unit");
+        assertEq(_pendingDelta(), 1, "a buy-back of one size unit is in flight");
 
-        _expectBlocked();
+        uint256 idle = usdc.balanceOf(address(vault));
+        _liquidateSecond(SEIZE);
+        uint256 repaid = idle - usdc.balanceOf(address(vault));
 
-        uint256 repaid = rival.liquidate(market, borrower2, SEIZE);
-        assertGt(Units.value(SEIZE, CRASH_PX) - repaid, 500e6, "the buyer walks off with the bonus");
+        assertGt(Units.value(SEIZE, CRASH_PX) - repaid, 500e6, "the vault earns the bonus, not the buyer");
+        assertEq(vault.inventory(), SEIZE - DUST + SEIZE);
+        assertEq(_pendingDelta(), -40_000, "the hedge in flight is now the short");
     }
 
-    /// @dev `syncHedge` is open to anyone, so no block ever shows the vault without a pending hedge.
-    function test_poc_syncAndBuyInOneTransactionLeavesNoWindow() public {
+    /// @dev `syncHedge` is open to anyone, so the buyer can keep the vault from ever being Idle. It liquidates anyway.
+    function test_liquidate_whileABuyerAlwaysKeepsABuyBackInFlight() public {
         rival.buy(DUST);
         for (uint256 i; i < 10; ++i) {
-            _expectBlocked();
-            _relay(); // the buy-back is filled and acknowledged: a sync would leave the vault Idle
-            _expectBlocked();
+            assertGt(_pendingDelta(), 0, "a buy-back is in flight");
+            if (i % 2 == 1) _relay(); // every other round it is filled already, and only the sync is missing
+            _liquidateSecond(1e18);
+            _relay();
             rival.syncAndBuy(DUST);
         }
-        _expectBlocked();
+        assertEq(vault.inventory(), SEIZE + 10e18 - 11 * DUST);
     }
 
-    /// @dev No purchase needed: `unwindStep` is open to anyone too, and queues the same kind of buy-back.
-    function test_poc_unwindStepBlocksTheLiquidation() public {
+    function test_liquidate_rightAfterAnUnwindStep() public {
         _alignPool(CRASH_PX);
-        vm.prank(address(rival));
-        vault.unwindStep();
-        _expectBlocked();
+        vault.unwindStep(); // open to anyone, and starts a buy-back like a purchase does
+        assertEq(_pendingDelta(), 2000);
+
+        _liquidateSecond(SEIZE);
+        assertEq(vault.inventory(), SEIZE - 2e18 + SEIZE);
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
 
-    function _liquidateSecond() internal {
+    function _liquidateSecond(uint256 seized) internal {
         vm.prank(keeper);
-        vault.liquidate(market, borrower2, SEIZE);
+        vault.liquidate(market, borrower2, seized);
     }
 
-    function _expectBlocked() internal {
-        vm.prank(keeper);
-        vm.expectRevert(ISeiz3Vault.HedgePending.selector);
-        vault.liquidate(market, borrower2, SEIZE);
+    function _pendingDelta() internal view returns (int64 delta) {
+        (delta,) = _pending();
     }
 }
