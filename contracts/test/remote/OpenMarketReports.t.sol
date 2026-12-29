@@ -121,6 +121,32 @@ contract OpenMarketReportsTest is MarketReportBase {
         assertTrue(risk.marketOpen());
     }
 
+    /// Whatever the stranger reported and however long the feed lets it count, taking the forwarder away leaves the vault
+    /// and the hook as if it had never been sent.
+    function testFuzz_takingTheForwarderAwayUndoesAnyReport(
+        bool ownerOpen,
+        bool open,
+        uint256 capacity,
+        uint32 age,
+        uint256 later
+    ) public {
+        vm.prank(owner);
+        risk.setMarketOpen(ownerOpen);
+        (, uint256 ask, uint24 fee,) = hook.quote();
+        _setFeed(age);
+        _strangerReports(open, capacity);
+
+        _trust(DeployHelpers.CRE_OFF);
+        _wait(bound(later, 1, 2 days));
+
+        assertEq(abi.encode(risk.get()), abi.encode(risk.params()), "the owner's caps");
+        assertEq(risk.marketOpen(), ownerOpen, "the owner's market flag");
+        (, uint256 askAfter, uint24 feeAfter,) = hook.quote();
+        assertEq(askAfter, ask);
+        assertEq(feeAfter, fee);
+        _assertLiquidates();
+    }
+
     function _assertStored(bool open, uint128 capacity) internal view {
         (bool storedOpen, uint64 observedAt, uint128 storedCapacity) = risk.lastReport();
         assertEq(observedAt, vm.getBlockTimestamp(), "the report landed");
