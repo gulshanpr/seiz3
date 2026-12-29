@@ -16,11 +16,12 @@ const round = (x: number, digits: number) => Number(x.toFixed(digits));
 
 /**
  * Liquidations and unwinds, numbered and linked. Each LiquidationTaken or Unwound transaction starts an operation (an
- * Unwound with the hook's InventoryFill beside it is a buyer filled from the vault, otherwise a keeper push); the
- * vault keeps one hedge in flight at a time, so every HedgeSent and HedgeConfirmed after it, until it's confirmed,
- * belongs to it (retries included). Unwinds sell the vault's stock first in, first out, so each one says whose stock
- * it sold, and each liquidation how much of it is still held. Stock already there before the first scanned block is
- * LIQ-0. Returns the operations oldest first and, for the activity feed, which one each event belongs to.
+ * Unwound with the hook's InventoryFill beside it is a buyer filled from the vault, otherwise a keeper push), and every
+ * HedgeSent after it, until it's confirmed, belongs to it (retries included). A liquidation doesn't wait for an
+ * unwind's buy-back, so the next HedgeConfirmed can settle both: the vault's sync waits for every order. Unwinds sell
+ * the vault's stock first in, first out, so each one says whose stock it sold, and each liquidation how much of it is
+ * still held. Stock already there before the first scanned block is LIQ-0. Returns the operations oldest first and, for
+ * the activity feed, which one each event belongs to.
  */
 export function buildOperations(
   events: readonly ActivityEvent[],
@@ -52,6 +53,7 @@ export function buildOperations(
   const operations: Operation[] = [];
   const opOf = new Map<ActivityEvent, string>();
   let current: Operation | null = null;
+  let unconfirmed: Operation[] = [];
   let liq = 0;
   let unw = 0;
 
@@ -81,12 +83,19 @@ export function buildOperations(
         soldTo: isLiq ? null : group.some((e) => e.type === "InventoryFill") ? "buyer" : "pool",
       };
       operations.push(current);
+      unconfirmed.push(current);
     }
     for (const e of group) {
       if (current === null) continue; // a confirmation of something from before the feed
       if (e.type === "HedgeSent" && current.confirmed === null) current.orders.push(order(e));
-      if (e.type === "HedgeConfirmed" && current.confirmed === null) {
-        current.confirmed = { txHash: e.txHash, timestamp: e.timestamp, actual: String(e.args.actual) };
+      if (e.type === "HedgeConfirmed") {
+        const confirmed = {
+          txHash: e.txHash,
+          timestamp: e.timestamp,
+          actual: String(e.args.actual),
+        };
+        for (const op of unconfirmed) op.confirmed = confirmed;
+        unconfirmed = [];
       }
       opOf.set(e, current.id);
     }
