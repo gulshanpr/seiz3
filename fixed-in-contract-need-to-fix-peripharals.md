@@ -126,7 +126,7 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 - **Cause:** only the LP itself can call [`claimQueued`](contracts/src/remote/Seiz3VaultRemote.sol#L276).
 - **Checked:** in Foundry tests on 2026-12-30, with half of the shares queued and enough USDC to pay them. The other LPs earned 539 USDC from two liquidations, and 1,079 from the same two when the queued LP claimed first. It isn't worth doing on purpose: the LP earned 539 too, and 1,618 if it hadn't queued at all, because the vault could then take six. Nobody can join the queue while the vault has USDC to spare.
 - **To do:** let anyone claim for an LP, `claimQueued(address lp)`, which still pays only that LP, and have the keeper call it once there is USDC for the queue. The web app's [claim button](packages/web/src/components/try/VaultCard.tsx#L62) then passes the wallet's address. It takes 53 bytes of the vault (see the next entry).
-- **Decide first:** a stranger could then choose when a queued LP is paid. Paid early, the LP leaves its part of the gains that haven't vested yet to the others.
+- **Decide first:** whether a stranger may choose when a queued LP is paid. See [the improvement notes](improvement-notes.md).
 
 ## The vault is close to the contract size limit
 
