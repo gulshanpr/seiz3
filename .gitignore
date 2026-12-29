@@ -41,3 +41,7 @@ research/
 .agents/
 .claude/
 skills-lock.json
+.solidity-auditor/memory.tsv
+.solidity-auditor/memory.tsv.tmp
+.solidity-auditor/runs/*/memory-before.tsv
+.solidity-auditor/runs/*/source-names.tsv
