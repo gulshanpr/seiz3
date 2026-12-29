@@ -182,7 +182,8 @@ abstract contract RemoteBase is Test {
     }
 
     function _seedPool() internal virtual {
-        seeder.initialize(key, UnwindLib.sqrtPriceAt(START_PX, nvdax0));
+        vm.prank(owner); // the hook lets nobody else
+        pm.initialize(key, UnwindLib.sqrtPriceAt(START_PX, nvdax0));
         _addLiquidity(_poolDepth(), 1000, bytes32(0));
     }
 

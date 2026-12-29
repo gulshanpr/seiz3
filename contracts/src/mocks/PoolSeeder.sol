@@ -29,6 +29,8 @@ contract PoolSeeder is IUnlockCallback, Ownable {
         poolManager = poolManager_;
     }
 
+    /// @notice For pools without a hook. Seiz3HookRemote refuses it: the hook's owner creates the vault's pool, by
+    ///         calling the PoolManager directly.
     function initialize(PoolKey calldata key, uint160 sqrtPriceX96) external onlyOwner returns (int24 tick) {
         return poolManager.initialize(key, sqrtPriceX96);
     }
