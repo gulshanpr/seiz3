@@ -113,8 +113,8 @@ export const hedgeOrderSchema = z.object({
 
 /**
  * A liquidation or an unwind, end to end: its order, any retries, and the sync that confirmed it. A liquidation can
- * start while an unwind's buy-back is still in flight; one sync then confirms both. Unwinds sell the stock first in,
- * first out: `lots` says whose stock each unwind sold and how much of each liquidation is still held.
+ * start while an unwind's buy-back or a smaller liquidation's short is still in flight; one sync then confirms them all.
+ * Unwinds sell the stock first in, first out: `lots` says whose stock each unwind sold and how much of each liquidation is still held.
  */
 export const operationSchema = z.object({
   id: z.string(), // LIQ-n, UNW-n; LIQ-0 is stock held before the feed starts

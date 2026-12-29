@@ -68,6 +68,15 @@ describe("buildOperations: one confirmation per hedge", () => {
     ]);
   });
 
+  it("settles a run of liquidations with one confirmation", () => {
+    const events = feed(liquidation(10), liquidation(40), confirmation("-50000"));
+
+    expect(summary(events, nvdax(50))).toEqual([
+      { id: "LIQ-1", orders: ["-10000"], confirmedBy: "0x3" },
+      { id: "LIQ-2", orders: ["-40000"], confirmedBy: "0x3" },
+    ]);
+  });
+
   it("counts a retry after such an overlap toward the liquidation, and settles both once it is confirmed", () => {
     // HyperCore rejected both orders: one more covers what is missing
     const overlap = [
