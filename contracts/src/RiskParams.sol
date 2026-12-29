@@ -54,6 +54,7 @@ contract RiskParams is ReceiverTemplate {
     error InvalidParams();
     error ReportOutOfOrder();
     error ReportFromFuture();
+    error ForwarderNotSet();
 
     /// @param forwarder_ the Chainlink forwarder allowed to deliver reports (`ReceiverTemplate`)
     constructor(address owner_, address forwarder_, Params memory p) ReceiverTemplate(forwarder_) {
@@ -101,7 +102,10 @@ contract RiskParams is ReceiverTemplate {
     }
 
     /// @dev Reports arrive in observation order; a replayed or delayed one is rejected rather than rolling state back.
+    ///      `ReceiverTemplate` lets every caller through while the forwarder is address(0); here, as in HyperCoreGateway,
+    ///      that refuses every report instead.
     function _processReport(bytes calldata data) internal override {
+        if (this.getForwarderAddress() == address(0)) revert ForwarderNotSet();
         (bool open, uint256 capacity, uint64 observedAt) = abi.decode(data, (bool, uint256, uint64));
         if (observedAt <= lastReport.observedAt) revert ReportOutOfOrder();
         if (observedAt > block.timestamp + MAX_CLOCK_SKEW) revert ReportFromFuture();

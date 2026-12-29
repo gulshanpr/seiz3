@@ -76,6 +76,22 @@ contract RiskParamsTest is Test {
         risk.onReport("", _payload(true, 1000e6, uint64(block.timestamp)));
     }
 
+    /// @dev ReceiverTemplate skips its sender check while the forwarder is address(0); RiskParams refuses instead. This
+    ///      report has no hedge capacity: taken, it would stop every liquidation.
+    function testFuzz_report_noForwarderRefusesEveryCaller(address caller) public {
+        vm.prank(owner);
+        risk.setForwarderAddress(address(0));
+
+        vm.prank(caller);
+        vm.expectRevert(RiskParams.ForwarderNotSet.selector);
+        risk.onReport("", _payload(true, 0, uint64(block.timestamp)));
+
+        (, uint64 observedAt,) = risk.lastReport();
+        assertEq(observedAt, 0, "nothing reported");
+        assertEq(risk.get().maxLiquidation, risk.params().maxLiquidation, "the owner's cap still applies");
+        assertFalse(risk.marketOpen(), "and the owner's market flag");
+    }
+
     function test_report_lowersMaxLiquidationToTheHedgeCapacity() public {
         _report(true, 1234e6, block.timestamp);
         assertEq(risk.get().maxLiquidation, 1234e6);
