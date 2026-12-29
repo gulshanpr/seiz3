@@ -23,7 +23,8 @@ import {RemoteBase} from "./RemoteBase.sol";
 
 /// @notice Audit finding 11 (.solidity-auditor/runs/20261223-030250/full-report.md): anyone can create the pool, or
 ///         move its price while it is empty, before SeedPool.s.sol adds liquidity. The script took whatever price it
-///         found, so whoever set it bought the seed's tokens for a fraction of their value.
+///         found, so whoever set it bought the seed's tokens for a fraction of their value: 178,815 USDC of the 200,000
+///         that go into the vault's pool. Now the script adds liquidity at HyperCore's price or not at all.
 /// @dev The stack as DeployRemote.s.sol leaves it, with the pool not created yet: `forge script`'s default sender
 ///      deployed everything and runs SeedPool.s.sol. The cases run on both pools it seeds and in both token orders.
 abstract contract SeedPoolPriceBase is RemoteBase {
@@ -90,7 +91,7 @@ abstract contract SeedPoolPriceBase is RemoteBase {
             nvdax: address(nvdax),
             nvdax0: nvdax0,
             thin: _thin(),
-            initPrice: START_PX,
+            oraclePrice: START_PX,
             usdcAmount: _seedUsdc(),
             rangeBps: _thin() ? 300 : 1000
         });
@@ -147,22 +148,26 @@ abstract contract SeedPoolPriceBase is RemoteBase {
         return UnwindLib.usdcPerNvdaxAt(_sqrtPrice(), nvdax0);
     }
 
-    // ─── the attack ───────────────────────────────────────────────────────
+    function _assertSeededAtTheOracle() internal {
+        assertApproxEqRel(_price(), START_PX, 1e12, "seeded at the oracle");
+        assertGt(pm.getLiquidity(pool.toId()), 0);
+        assertEq(_arbitrage(), 0, "nothing to take");
+    }
 
-    /// @dev One call, no money: create the pool first at ten times the price. Then sell NVDAx into the seed.
+    // ─── the attack, refused ──────────────────────────────────────────────
+
+    /// @dev One call, no money: create the pool first at ten times the price. Before the fix the seed went in there.
     function test_strangerCreatesThePoolAtTenTimesThePrice() public {
         _createPoolAt(10 * START_PX);
         script.seed(_config());
-        assertApproxEqRel(_price(), 10 * START_PX, 1e12, "the seed trusts the stranger's price");
-        assertGt(_arbitrage(), int256(_seedUsdc() * 80 / 100), "and the stranger takes most of it");
+        _assertSeededAtTheOracle();
     }
 
-    /// @dev The same the other way: a tenth of the price, and the stranger buys the minted NVDAx.
+    /// @dev The same the other way: a tenth of the price, for the minted NVDAx.
     function test_strangerCreatesThePoolAtATenthOfThePrice() public {
         _createPoolAt(START_PX / 10);
         script.seed(_config());
-        assertApproxEqRel(_price(), START_PX / 10, 1e12, "the seed trusts the stranger's price");
-        assertGt(_arbitrage(), int256(_seedUsdc() * 5), "ten times the NVDAx, sold for a tenth");
+        _assertSeededAtTheOracle();
     }
 
     /// @dev Creating the pool at the right price doesn't help on its own: a swap through an empty pool costs nothing.
@@ -171,17 +176,15 @@ abstract contract SeedPoolPriceBase is RemoteBase {
         seeder.initialize(pool, UnwindLib.sqrtPriceAt(START_PX, nvdax0));
         assertEq(_tradeTo(10 * START_PX), 0, "no liquidity: the move is free");
         script.seed(_config());
-        assertGt(_arbitrage(), int256(_seedUsdc() * 80 / 100));
+        _assertSeededAtTheOracle();
     }
 
-    /// @dev The report's check lets a price through that is off by up to `rangeBps`: 10% on the vault's pool, 3% on
-    ///      market A's. That is already worth taking.
-    function test_aPriceInsideTheSeedsRangeIsWorthTaking() public {
-        uint256 rangeBps = _config().rangeBps;
-        _createPoolAt(START_PX * (10_000 + rangeBps) / 10_000);
+    /// @dev The report's check would let this price through (off by `rangeBps`), and it was worth 7,619 USDC on the
+    ///      vault's pool.
+    function test_aPriceInsideTheSeedsRangeIsMovedBackToo() public {
+        _createPoolAt(START_PX * (10_000 + _config().rangeBps) / 10_000);
         script.seed(_config());
-        int256 gain = _arbitrage();
-        assertGt(gain, int256(_seedUsdc() / 100), "over 1% of the seed");
+        _assertSeededAtTheOracle();
     }
 }
 

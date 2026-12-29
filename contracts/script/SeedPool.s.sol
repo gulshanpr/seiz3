@@ -15,6 +15,7 @@ import {LiquidityAmounts} from "@uniswap/v4-periphery/src/libraries/LiquidityAmo
 import {MockNVDAx} from "../src/mocks/MockNVDAx.sol";
 import {PoolSeeder} from "../src/mocks/PoolSeeder.sol";
 import {UnwindLib} from "../src/libs/UnwindLib.sol";
+import {Units} from "../src/libs/Units.sol";
 import {DeployHelpers} from "./DeployHelpers.sol";
 
 /// @notice Initialises the NVDAx/USDC v4 pool (first run) and adds liquidity through PoolSeeder.
@@ -22,12 +23,20 @@ import {DeployHelpers} from "./DeployHelpers.sol";
 /// deployment file (DeployRemote.s.sol writes one), THIN=true seeds market A's separate pool instead of the vault's.
 /// The deployer must hold USDC_AMOUNT USDC; NVDAx is minted if the deployer owns MockNVDAx.
 ///
-///   NETWORK=base-sepolia THIN=true forge script script/SeedPool.s.sol --rpc-url $RPC --broadcast
+/// PRICE_USD6 is the price to trust, HyperCore's oracle. The pool's own price isn't one: anyone can create the pool
+/// first, and moving its price is free while it is empty. A pool that is off is moved back before it gets liquidity,
+/// or the script stops.
+///
+///   NETWORK=base-sepolia THIN=true PRICE_USD6=217000000 \
+///     forge script script/SeedPool.s.sol --rpc-url $RPC --broadcast --slow
 contract SeedPool is Script {
     using PoolIdLibrary for PoolKey;
     using StateLibrary for IPoolManager;
 
     uint256 constant BPS = 10_000;
+    /// @dev What moving a pool back to the oracle may spend, as a part of what is being seeded. An empty pool moves for
+    ///      free; this covers dust that someone left in the way.
+    uint256 constant MOVE_BUDGET_BPS = 100;
 
     struct Config {
         PoolSeeder seeder;
@@ -36,10 +45,13 @@ contract SeedPool is Script {
         address nvdax;
         bool nvdax0;
         bool thin;
-        uint256 initPrice; // only used if the pool is new
+        uint256 oraclePrice; // USDC (6 dec) per NVDAx
         uint256 usdcAmount;
         uint256 rangeBps;
     }
+
+    /// @dev The pool trades too far from the oracle, and moving it back takes more than the budget.
+    error PoolOffOracle(uint256 poolPrice, uint256 oraclePrice);
 
     function run() external {
         seed(_config());
@@ -48,13 +60,13 @@ contract SeedPool is Script {
     /// @notice Everything `run` does once it has read the environment and the deployment file.
     function seed(Config memory c) public {
         vm.startBroadcast();
-        uint160 sqrtPriceX96 = _ensureInitialized(c);
+        uint160 sqrtPriceX96 = _poolAtOracle(c);
         uint256 price = UnwindLib.usdcPerNvdaxAt(sqrtPriceX96, c.nvdax0);
         uint256 nvdaxAmount = c.usdcAmount * 1e18 / price;
         (int24 tickLower, int24 tickUpper) = _range(price, c.rangeBps, c.nvdax0, c.key.tickSpacing);
         uint128 liquidity = _liquidity(c, sqrtPriceX96, tickLower, tickUpper, nvdaxAmount);
 
-        _fund(c, nvdaxAmount);
+        _fund(c, c.usdcAmount, nvdaxAmount);
         // separate salts so the thin and deep positions can be pulled independently
         c.seeder
             .modifyLiquidity(c.key, tickLower, tickUpper, int256(uint256(liquidity)), bytes32(uint256(c.thin ? 0 : 1)));
@@ -75,7 +87,7 @@ contract SeedPool is Script {
         // Keys come from the deployment file: the vault's names the hook, so it can't be rebuilt from tokens alone.
         c.key = _key(dep, c.thin && vm.keyExistsJson(dep, ".thinPoolKey") ? ".thinPoolKey" : ".poolKey");
         c.nvdax0 = Currency.unwrap(c.key.currency0) == c.nvdax;
-        c.initPrice = vm.envOr("PRICE_USD6", uint256(217e6));
+        c.oraclePrice = vm.envUint("PRICE_USD6"); // no default: a stale one would move the pool to the wrong price
         c.usdcAmount = vm.envOr("USDC_AMOUNT", c.thin ? uint256(2000e6) : uint256(200_000e6));
         c.rangeBps = vm.envOr("RANGE_BPS", c.thin ? uint256(300) : uint256(1000));
     }
@@ -88,12 +100,28 @@ contract SeedPool is Script {
         key.hooks = IHooks(vm.parseJsonAddress(dep, string.concat(at, ".hooks")));
     }
 
-    function _ensureInitialized(Config memory c) internal returns (uint160 sqrtPriceX96) {
-        (sqrtPriceX96,,,) = c.seeder.poolManager().getSlot0(c.key.toId());
+    /// @dev Create the pool at the oracle price, or make sure an existing one trades there: within the band the vault
+    ///      itself trades in, which the pool bot keeps a live pool to. A pool further off is moved to the oracle.
+    function _poolAtOracle(Config memory c) internal returns (uint160 sqrtPriceX96) {
+        IPoolManager poolManager = c.seeder.poolManager();
+        uint160 oracleSqrtPriceX96 = UnwindLib.sqrtPriceAt(c.oraclePrice, c.nvdax0);
+        (sqrtPriceX96,,,) = poolManager.getSlot0(c.key.toId());
         if (sqrtPriceX96 == 0) {
-            sqrtPriceX96 = UnwindLib.sqrtPriceAt(c.initPrice, c.nvdax0);
-            c.seeder.initialize(c.key, sqrtPriceX96);
+            c.seeder.initialize(c.key, oracleSqrtPriceX96);
+            return oracleSqrtPriceX96;
         }
+
+        uint256 price = UnwindLib.usdcPerNvdaxAt(sqrtPriceX96, c.nvdax0);
+        if (Units.diffBps(price, c.oraclePrice) <= DeployHelpers.defaultRisk().oracleBandBps) return sqrtPriceX96;
+
+        uint256 usdcBudget = c.usdcAmount * MOVE_BUDGET_BPS / BPS;
+        _fund(c, usdcBudget, usdcBudget * 1e18 / c.oraclePrice);
+        try c.seeder.swapToPrice(c.key, oracleSqrtPriceX96) {}
+        catch {
+            revert PoolOffOracle(price, c.oraclePrice);
+        }
+        console.log("pool was off the oracle, moved back from (USDC 6 dec per NVDAx)", price);
+        (sqrtPriceX96,,,) = poolManager.getSlot0(c.key.toId());
     }
 
     function _liquidity(Config memory c, uint160 sqrtPriceX96, int24 tickLower, int24 tickUpper, uint256 nvdaxAmount)
@@ -111,10 +139,13 @@ contract SeedPool is Script {
         );
     }
 
-    function _fund(Config memory c, uint256 nvdaxAmount) internal {
+    /// @dev Approve exactly what the next call may spend. The script's own checks run before anything is sent, so on
+    ///      chain the allowance is what guards against a price that moved in between: at a price more than about 1% away
+    ///      the liquidity needs more of one token than approved here, and adding it reverts. Never approve more.
+    function _fund(Config memory c, uint256 usdcAmount, uint256 nvdaxAmount) internal {
         (, address deployer,) = vm.readCallers();
         if (IERC20(c.nvdax).balanceOf(deployer) < nvdaxAmount) MockNVDAx(c.nvdax).mint(deployer, nvdaxAmount);
-        IERC20(c.usdc).approve(address(c.seeder), c.usdcAmount);
+        IERC20(c.usdc).approve(address(c.seeder), usdcAmount);
         IERC20(c.nvdax).approve(address(c.seeder), nvdaxAmount);
     }
 
