@@ -7,14 +7,15 @@ import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {RiskParams} from "../../src/RiskParams.sol";
-import {DeployHelpers} from "../../script/DeployHelpers.sol";
+import {Units} from "../../src/libs/Units.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
 /// @notice The unwind cooldown under random orderings of purchases, liquidations, unwinds, syncs and market hours: only
 ///         the vault's own last push into the pool may hold the next one back, and it always does.
-/// @dev The test is its own handler: the fuzzer calls the `do…` functions.
+/// @dev The test is its own handler: the fuzzer calls the `do…` functions. Sizes and times come from the setup and from
+///      RiskParams, so the runs mean the same at any price, stock, chunk and cooldown.
 contract UnwindPaceInvariantsTest is RemoteBase {
-    uint256 internal constant UNIT = 1e15; // one Core size unit, 0.001 NVDA
+    uint256 internal constant UNIT = 10 ** (18 - SZ_DEC); // one Core size unit
 
     address internal whale = makeAddr("whale"); // a position large enough to stay liquidatable for a whole run
     address internal buyer = makeAddr("buyer");
@@ -25,15 +26,15 @@ contract UnwindPaceInvariantsTest is RemoteBase {
     function setUp() public override {
         super.setUp();
         core.forceDexBalance(hedge, 10 * CORE_MARGIN); // these runs are about pace: margin never gets in the way
-        _openBorrower(whale, 3000e18, 7600);
-        usdc.mint(buyer, 1_000_000e6);
+        _openBorrower(whale, usdc.balanceOf(address(morpho)) * 1e18 / START_PX, 7600); // most of what is left to borrow
+        usdc.mint(buyer, type(uint128).max);
         vm.prank(buyer);
         usdc.approve(address(swapRouter), type(uint256).max);
         _takeAndHedge();
 
-        // the pool stays at $217, over the hook's ask; the wider band lets unwinds sell there too
-        RiskParams.Params memory p = DeployHelpers.defaultRisk();
-        p.oracleBandBps = 2000;
+        // the pool stays at the price before the crash, over the hook's ask; the wider band lets unwinds sell there too
+        RiskParams.Params memory p = risk.params();
+        p.oracleBandBps = uint16(2 * Units.diffBps(START_PX, CRASH_PX));
         _setRisk(p);
 
         bytes4[] memory actions = new bytes4[](6);
@@ -78,7 +79,7 @@ contract UnwindPaceInvariantsTest is RemoteBase {
 
     function doLiquidate(uint256 units) external {
         vm.prank(keeper);
-        try vault.liquidate(market, whale, bound(units, 1, 10_000) * UNIT) {} catch {}
+        try vault.liquidate(market, whale, bound(units, 1, SEIZE / UNIT / 4) * UNIT) {} catch {}
     }
 
     function doSettle() external {
@@ -92,7 +93,7 @@ contract UnwindPaceInvariantsTest is RemoteBase {
     }
 
     function doWait(uint256 secs) external {
-        _wait(bound(secs, 1, 400));
+        _wait(bound(secs, 1, uint256(risk.params().cooldownClosedSec) * 4 / 3));
     }
 
     // ─── what always holds ────────────────────────────────────────────────

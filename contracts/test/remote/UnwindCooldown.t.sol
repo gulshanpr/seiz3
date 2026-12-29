@@ -6,6 +6,7 @@ import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
+import {RiskParams} from "../../src/RiskParams.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
 /// @notice Audit finding 7 (.solidity-auditor/runs/20261223-030250/full-report.md): a hook purchase of any size used to
@@ -13,23 +14,25 @@ import {RemoteBase} from "./RemoteBase.sol";
 ///         for as long as it liked. Now only `unwindStep` starts it.
 ///         Not covered here: a buy-back in flight still holds an unwind back until it is synced, whatever its size, so a
 ///         buyer who returns after every sync can still block it. That is finding 12 (no minimum fill in the hook).
-/// @dev Each test starts after hours with 40 NVDA of hedged stock, no order in flight, and the pool just over the hook's
-///      ask, where the bots keep it: the hook sells there and `unwindStep` may sell too.
+/// @dev Each test starts after hours with SEIZE of hedged stock and no order in flight. Sizes and times come from the
+///      setup and from RiskParams, so the tests hold for any price, stock, chunk and cooldown.
 contract UnwindCooldownTest is RemoteBase {
-    uint256 internal constant DUST = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
-    uint256 internal constant CHUNK = 2e18; // the most one sale can move (maxUnhedged)
+    uint256 internal constant DUST = 10 ** (18 - SZ_DEC); // one Core size unit, the least the hook sells
 
     address internal buyer = makeAddr("buyer");
-    uint256 internal cooldown;
+    uint256 internal settleSecs; // what an order takes from the sale to its confirmation
 
     function setUp() public override {
         super.setUp();
-        _takeAndHedge();
-        (, uint256 ask,,) = hook.quote();
-        _alignPool(ask * 10_005 / 10_000);
-        cooldown = risk.cooldown();
+        _setPrice(CRASH_PX);
+        _liquidate(SEIZE);
+        uint256 sentAt = vm.getBlockTimestamp();
+        _settle();
+        settleSecs = vm.getBlockTimestamp() - sentAt;
 
-        usdc.mint(buyer, 1_000_000e6);
+        _alignPool(CRASH_PX);
+        _addLiquidity(_poolDepth(), 1000, "after the crash"); // the pool's first range may end above this price
+        usdc.mint(buyer, type(uint128).max);
         vm.prank(buyer);
         usdc.approve(address(swapRouter), type(uint256).max);
     }
@@ -37,79 +40,109 @@ contract UnwindCooldownTest is RemoteBase {
     // ─── purchases no longer hold the unwind back ─────────────────────────
 
     function test_unwindStep_rightAfterADustPurchaseSettles() public {
-        _wait(cooldown);
+        _wait(risk.cooldown());
         _buy(DUST);
         _settle();
+        uint256 left = vault.inventory();
 
         _unwind();
-        assertEq(vault.inventory(), SEIZE - DUST - CHUNK);
+        assertLt(vault.inventory(), left);
+        assertEq(vault.lastUnwindAt(), vm.getBlockTimestamp());
     }
 
-    /// @dev The buyer that used to stop the unwind: 0.001 NVDA a second before every cooldown ends. The vault sells its
-    ///      40 NVDA as fast as it would alone, a chunk every five minutes and the seconds a buy-back takes.
+    /// @dev The buyer that used to stop the unwind: one size unit a second before every cooldown ends. The vault sells
+    ///      its stock in no more pushes than it would alone, each held up at most by the buy-back it has to wait for.
     function test_unwind_keepsItsPaceUnderDustPurchases() public {
-        uint256 start = vm.getBlockTimestamp();
-        uint256 steps;
-        while (vault.inventory() != 0) {
-            _unwind();
-            _settle();
-            ++steps;
-            if (vault.inventory() == 0) break;
-            _wait(vault.lastUnwindAt() + cooldown - 1 - vm.getBlockTimestamp());
-            _buy(DUST);
-            _settle();
-        }
+        uint256 start = vm.snapshotState();
+        (uint256 pushesAlone, uint256 secsAlone) = _sellEverything(false);
+        vm.revertToState(start);
+        (uint256 pushes, uint256 secs) = _sellEverything(true);
 
-        assertEq(steps, 20, "40 NVDA in chunks of 2");
-        assertLt(vm.getBlockTimestamp() - start, 20 * (cooldown + 10), "under two hours");
+        assertLe(pushes, pushesAlone, "no more pushes than alone");
+        assertLe(secs, secsAlone + pushes * settleSecs, "late by the buy-backs at most");
         assertEq(core.szi(hedge), 0, "the short is closed");
     }
 
     // ─── the vault's own sells still wait for each other ──────────────────
 
-    function test_unwindStep_waitsOutItsOwnCooldown() public {
-        _assertWaitsForTheLastPush(300);
+    /// @dev Whatever cooldowns the owner sets, after hours and then with the market open.
+    function testFuzz_unwindStep_waitsOutItsOwnCooldown(uint256 closedSecs, uint256 openSecs, uint256 chunk) public {
+        RiskParams.Params memory p = _setPace(closedSecs, openSecs, chunk);
+        _unwind();
+        _settle();
+        _assertNextUnwindAfter(p.cooldownClosedSec);
+        _settle();
         vm.prank(owner);
         risk.setMarketOpen(true);
-        _wait(300);
-        _assertWaitsForTheLastPush(10);
+        _assertNextUnwindAfter(p.cooldownOpenSec);
     }
 
     /// @dev Any purchase at any time after a push. The cooldown ends when it would have ended without it, to the second.
-    function testFuzz_purchase_leavesTheCooldownAlone(uint256 size, uint256 delay) public {
-        size = bound(size, 1, CHUNK / DUST) * DUST;
+    function testFuzz_purchase_leavesTheCooldownAlone(uint256 size, uint256 delay, uint256 cooldown, uint256 chunk)
+        public
+    {
+        RiskParams.Params memory p = _setPace(cooldown, cooldown, chunk);
         _unwind();
-        uint64 pushedAt = vault.lastUnwindAt();
+        uint256 pushedAt = vault.lastUnwindAt();
         _settle();
-        _wait(bound(delay, 1, 280)); // leaves a few seconds to settle the purchase before the cooldown ends
-        _buy(size);
-        assertEq(vault.inventory(), SEIZE - CHUNK - size, "filled by the vault, cooldown or not");
+        // late enough to matter, early enough to be settled a second before the cooldown ends
+        uint256 lastChance = pushedAt + p.cooldownClosedSec - 1 - settleSecs;
+        _waitUntil(bound(delay, vm.getBlockTimestamp(), lastChance));
+        _buy(bound(size, 1, p.maxUnhedged) * DUST);
         assertEq(vault.lastUnwindAt(), pushedAt);
         _settle();
 
-        _wait(pushedAt + cooldown - 1 - vm.getBlockTimestamp());
-        vm.expectRevert(ISeiz3Vault.Cooldown.selector);
-        vault.unwindStep();
-        _wait(1);
-        _unwind();
-        assertEq(vault.lastUnwindAt(), pushedAt + cooldown);
+        _assertNextUnwindAfter(p.cooldownClosedSec);
+        assertEq(vault.lastUnwindAt(), pushedAt + p.cooldownClosedSec);
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
 
-    function _assertWaitsForTheLastPush(uint256 secs) internal {
-        assertEq(risk.cooldown(), secs);
-        _unwind();
-        _settle();
-        _wait(vault.lastUnwindAt() + secs - 1 - vm.getBlockTimestamp());
-        vm.expectRevert(ISeiz3Vault.Cooldown.selector);
-        vault.unwindStep();
-        _wait(1);
-        _unwind();
-        _settle();
+    /// @dev Any cooldowns with room for two orders to settle in, and any chunk that leaves stock for four sales.
+    function _setPace(uint256 closedSecs, uint256 openSecs, uint256 chunk)
+        internal
+        returns (RiskParams.Params memory p)
+    {
+        p = risk.params();
+        p.cooldownClosedSec = uint32(bound(closedSecs, 2 * settleSecs + 1, 1 days));
+        p.cooldownOpenSec = uint32(bound(openSecs, 2 * settleSecs + 1, 1 days));
+        p.maxUnhedged = uint64(bound(chunk, 1, SEIZE / DUST / 4));
+        _setRisk(p);
     }
 
+    /// @dev `unwindStep` reverts until `secs` after the last one, and runs at that second.
+    function _assertNextUnwindAfter(uint256 secs) internal {
+        uint256 ready = vault.lastUnwindAt() + secs;
+        _waitUntil(ready - 1);
+        vm.expectRevert(ISeiz3Vault.Cooldown.selector);
+        vault.unwindStep();
+        _waitUntil(ready);
+        _unwind();
+    }
+
+    /// @dev Unwind as often as the cooldown allows until the stock is gone, with or without the dust buyer.
+    /// @return pushes how many unwinds it took
+    /// @return secs from the first to the last of them
+    function _sellEverything(bool dusted) internal returns (uint256 pushes, uint256 secs) {
+        uint256 start = vm.getBlockTimestamp();
+        while (vault.inventory() != 0) {
+            _unwind();
+            ++pushes;
+            secs = vm.getBlockTimestamp() - start;
+            _settle();
+            uint256 ready = vault.lastUnwindAt() + risk.cooldown();
+            if (dusted && vault.inventory() != 0) {
+                _waitUntil(ready - 1);
+                _buy(DUST);
+                _settle();
+            }
+            _waitUntil(ready);
+        }
+    }
+
+    /// @dev The pool bot has the pool on the oracle, and the keeper unwinds.
     function _unwind() internal {
+        _alignPool(CRASH_PX);
         vm.prank(keeper);
         vault.unwindStep();
     }
@@ -120,8 +153,16 @@ contract UnwindCooldownTest is RemoteBase {
         _sync();
     }
 
-    /// @dev USDC → exactly `nvdaxOut` NVDAx, through the public router.
+    function _waitUntil(uint256 time) internal {
+        if (time > vm.getBlockTimestamp()) _wait(time - vm.getBlockTimestamp());
+    }
+
+    /// @dev USDC → exactly `nvdaxOut` NVDAx, through the public router. The pool is just over the hook's ask, where
+    ///      anyone can push it, so the vault sells all of it.
     function _buy(uint256 nvdaxOut) internal {
+        (, uint256 ask,,) = hook.quote();
+        _alignPool(ask + ask / 1000);
+        uint256 stock = vault.inventory();
         bool zeroForOne = !nvdax0;
         vm.prank(buyer);
         swapRouter.swap(
@@ -134,5 +175,6 @@ contract UnwindCooldownTest is RemoteBase {
             PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
             ""
         );
+        assertEq(vault.inventory(), stock - nvdaxOut, "filled by the vault, cooldown or not");
     }
 }
