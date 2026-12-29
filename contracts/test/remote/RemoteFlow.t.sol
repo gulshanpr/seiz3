@@ -59,7 +59,8 @@ contract RemoteFlowTest is RemoteBase {
     function test_setUp_countsTheHedgeAccountOnHyperCore() public view {
         assertTrue(vault.coreFunded());
         assertEq(vault.coreUsdc(), CORE_MARGIN);
-        assertEq(vault.totalAssets(), LP_DEPOSIT + CORE_MARGIN);
+        assertEq(vault.coreMargin(), CORE_MARGIN, "as the operator's");
+        assertEq(vault.totalAssets(), LP_DEPOSIT, "so the LPs own what they put in");
         assertEq(vault.inTransit(), 0);
     }
 

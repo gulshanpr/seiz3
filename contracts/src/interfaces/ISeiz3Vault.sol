@@ -47,6 +47,8 @@ interface ISeiz3Vault {
     /// @param loss what a sale lost at the Core oracle price, taken out of the gains still vesting
     /// @param locked what is left of them; at 0, whatever they didn't cover has lowered the share price
     event LossAbsorbed(uint256 loss, uint256 locked);
+    /// @param amount USDC the operator brought to the vault for what the hedge earned on HyperCore
+    event HedgeGainPaid(uint256 amount);
 
     // ─── errors ───────────────────────────────────────────────────────────
     error VaultPaused();
@@ -122,4 +124,6 @@ interface ISeiz3Vault {
     function marginTarget() external view returns (uint256);
     function instantLiquidity() external view returns (uint256);
     function lockedGain() external view returns (uint256);
+    function coreMargin() external view returns (uint256);
+    function hedgeGain() external view returns (uint256);
 }
