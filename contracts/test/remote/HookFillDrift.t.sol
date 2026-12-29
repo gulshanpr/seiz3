@@ -6,116 +6,129 @@ import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
+import {RiskParams} from "../../src/RiskParams.sol";
 import {Units} from "../../src/libs/Units.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
 /// @notice Audit finding 08: the vault and its hook checked the hedge only as it stood before a sale. A short already
 ///         `maxUnhedged` over the stock passed, and the sale then added up to `maxUnhedged` more. Now the hook sells only
 ///         what keeps the short within the limit, and the vault refuses anything beyond that.
-/// @dev Each test starts with the vault Idle, 40 NVDA of stock and a short of 40.
+/// @dev Each test starts with the vault Idle, SEIZE of stock and a short of the same size. The limit is read from the
+///      setup, and the fuzz tests at the end set their own.
 contract HookFillDriftTest is RemoteBase {
-    int64 internal constant MAX = 2000; // maxUnhedged in Core size units: 2 NVDA
+    int64 internal limit; // maxUnhedged in Core size units
+    uint256 internal fullFill; // the same in NVDAx: the most one sale takes
+    uint256 internal unit; // one Core size unit in NVDAx
 
     address internal buyer = makeAddr("buyer");
+    address internal borrower2 = makeAddr("borrower2");
 
     function setUp() public override {
         super.setUp();
+        _openBorrower(borrower2, COLLATERAL, 7600);
         usdc.mint(buyer, 1_000_000e6);
         vm.prank(buyer);
         usdc.approve(address(swapRouter), type(uint256).max);
         _takeAndHedge();
-        assertEq(risk.get().maxUnhedged, uint64(MAX));
+
+        unit = Units.fromCoreSize(1, SZ_DEC);
+        limit = int64(risk.get().maxUnhedged);
+        fullFill = _nvdax(limit);
+        assertGt(limit, 1, "setup: half a fill has to be a whole size unit");
+        assertGe(vault.inventory(), 3 * fullFill, "setup: the tests sell up to three full fills");
     }
 
     // ─── the short no longer ends up twice the limit over the stock ───────
 
-    /// @dev HyperCore rejects one buy-back (an IOC order that finds no ask). The sync accepts the 2 NVDA that leaves,
-    ///      since it is within the limit. The hook used to sell the next buyer 2 more on top.
+    /// @dev HyperCore rejects one buy-back (an IOC order that finds no ask). The sync accepts the full fill that leaves,
+    ///      since it is within the limit. The hook used to sell the next buyer as much again on top.
     function test_hookFill_sellsNothingWhileTheShortIsAtTheLimit() public {
-        _buy(2e18);
+        _buy(fullFill);
+        assertEq(vault.inventory(), SEIZE - fullFill, "the vault sold a full fill");
         core.setDropNext(1);
         _relay();
         _sync();
-        assertEq(_overShort(), MAX, "at the limit, and the vault calls that hedged");
+        assertEq(_overShort(), limit, "at the limit, and the vault calls that hedged");
         (int64 delta,) = _pending();
         assertEq(delta, 0);
 
-        (uint256 capacity,,,) = hook.quote();
-        assertEq(capacity, 0, "no room for a sale");
-        _buy(2e18);
-        assertEq(nvdax.balanceOf(buyer), 4e18, "the buyer is served by the curve");
-        assertEq(vault.inventory(), SEIZE - 2e18, "not by the vault");
-        assertEq(_overShort(), MAX);
+        assertEq(_capacity(), 0, "no room for a sale");
+        _buy(fullFill);
+        assertEq(nvdax.balanceOf(buyer), 2 * fullFill, "the buyer is served by the curve");
+        assertEq(vault.inventory(), SEIZE - fullFill, "not by the vault");
+        assertEq(_overShort(), limit);
     }
 
     /// @dev The vault doesn't rely on the hook for it.
     function test_onHookFill_refusesASaleWhileTheShortIsAtTheLimit() public {
-        _forceOverShort(MAX);
-        _expectVaultRefuses(1e15);
-        _expectVaultRefuses(2e18);
+        _forceOverShort(limit);
+        _expectVaultRefuses(unit, ISeiz3Vault.HedgeDrift.selector);
+        _expectVaultRefuses(fullFill, ISeiz3Vault.HedgeDrift.selector);
     }
 
     // ─── what still sells ─────────────────────────────────────────────────
 
-    /// @dev HyperCore fills half of a buy-back: there is room for 1 NVDA, and buying that is enough to close the rest.
+    /// @dev HyperCore fills half of a buy-back: the hook sells the half there is room for, and one order then buys back
+    ///      both rounds.
     function test_hookFill_sellsTheRoomThatIsLeft() public {
-        _buy(2e18);
+        _buy(fullFill);
         core.setFillBps(5000);
         _relay();
         _sync();
-        assertEq(_overShort(), 1000);
+        int64 room = limit / 2; // what HyperCore filled, rounded down
+        assertEq(_overShort(), limit - room);
 
-        (uint256 capacity,,,) = hook.quote();
-        assertEq(capacity, 1e18);
-        _buy(2e18);
-        assertEq(vault.inventory(), SEIZE - 3e18, "1 from the vault, 1 from the curve");
-        assertEq(nvdax.balanceOf(buyer), 4e18);
-        assertEq(_overShort(), MAX, "up to the limit, not past it");
+        assertEq(_capacity(), _nvdax(room));
+        _buy(fullFill);
+        assertEq(vault.inventory(), SEIZE - fullFill - _nvdax(room), "the room from the vault, the rest from the curve");
+        assertEq(nvdax.balanceOf(buyer), 2 * fullFill);
+        assertEq(_overShort(), limit, "up to the limit, not past it");
         (int64 delta,) = _pending();
-        assertEq(delta, MAX, "one order buys back both rounds");
+        assertEq(delta, limit, "one order buys back both rounds");
 
         core.setFillBps(10_000);
         _relay();
         _sync();
         assertEq(_overShort(), 0);
-        (capacity,,,) = hook.quote();
-        assertEq(capacity, 2e18, "full fills again");
+        assertEq(_capacity(), fullFill, "full fills again");
     }
 
-    /// @dev One Core size unit decides, also with less than a unit of stock left over from a liquidation.
+    /// @dev Also with less than a size unit of stock left over from a liquidation, which no short covers: selling that on
+    ///      top of the room is the most that keeps the limit, and one wei more is refused.
     function test_onHookFill_stopsExactlyAtTheLimit() public {
-        _liquidate(1e18 + 0.4e15);
+        vm.prank(keeper);
+        vault.liquidate(market, borrower2, 1e18 + unit * 2 / 5);
         _relay();
         _sync();
-        _forceOverShort(500);
+        uint256 spare = vault.inventory() % unit;
 
-        _expectVaultRefuses(1.501e18);
-        _vaultSells(1.5e18);
-        assertEq(_overShort(), MAX);
+        int64 room = limit / 2;
+        _forceOverShort(limit - room);
+        _expectVaultRefuses(_nvdax(room) + spare + 1, ISeiz3Vault.HedgeDrift.selector);
+        _vaultSells(_nvdax(room));
+        assertEq(_overShort(), limit);
     }
 
     /// @dev A sale brings a short that is too small closer to the stock, so nothing changes there.
     function test_hookFill_sellsAFullFillWhileTheShortIsTooSmall() public {
-        _forceOverShort(-MAX);
-        (uint256 capacity,,,) = hook.quote();
-        assertEq(capacity, 2e18);
-        _buy(2e18);
-        assertEq(vault.inventory(), SEIZE - 2e18);
+        _forceOverShort(-limit);
+        assertEq(_capacity(), fullFill);
+        _buy(fullFill);
+        assertEq(vault.inventory(), SEIZE - fullFill);
         assertEq(_overShort(), 0);
         (int64 delta,) = _pending();
         assertEq(delta, 0, "nothing to buy back");
 
-        _forceOverShort(-MAX - 1);
-        (capacity,,,) = hook.quote();
-        assertEq(capacity, 0, "still never sells stock the short doesn't cover");
-        _expectVaultRefuses(1e15);
+        _forceOverShort(-limit - 1);
+        assertEq(_capacity(), 0, "still never sells stock the short doesn't cover");
+        _expectVaultRefuses(unit, ISeiz3Vault.HedgeDrift.selector);
     }
 
     /// @dev At the limit no hook sale can start a buy-back and `syncHedge` sees nothing to do, so the unwind has to
     ///      stay open: it is the only thing left that closes the short. Fixing `unwindStep`'s own check (finding 09)
     ///      must keep a way out of here.
     function test_unwindStep_bringsTheHookBackFromTheLimit() public {
-        _buy(2e18);
+        _buy(fullFill);
         core.setDropNext(1);
         _relay();
         _sync();
@@ -124,6 +137,7 @@ contract HookFillDriftTest is RemoteBase {
         assertEq(delta, 0, "a sync alone leaves it");
 
         _alignPool(CRASH_PX);
+        _addLiquidity(_poolDepth(), 1000, "crash"); // the crash can end below the range the pool was seeded with
         _wait(risk.cooldown());
         vm.prank(keeper);
         vault.unwindStep();
@@ -131,44 +145,57 @@ contract HookFillDriftTest is RemoteBase {
         _sync();
         assertEq(_overShort(), 0, "the short matches the stock again");
         _alignPool(START_PX);
-        (uint256 capacity,,,) = hook.quote();
-        assertEq(capacity, 2e18, "and the hook sells again");
+        assertEq(_capacity(), fullFill, "and the hook sells again");
     }
 
-    // ─── any size, any hedge ──────────────────────────────────────────────
+    // ─── any limit, any size, any hedge ───────────────────────────────────
 
-    /// @dev Whatever the short is and whatever the buyer asks for: the swap goes through in full, the short stays in
-    ///      the limit, and the hook offers exactly what the vault accepts.
-    function testFuzz_hookFill_staysInTheLimit(int256 overShort, uint256 wanted) public {
-        int64 before = int64(bound(overShort, -2 * MAX, 2 * MAX));
-        wanted = bound(wanted, 1, 5e18);
+    /// @dev Whatever the limit, the short and the purchase: the swap goes through in full, the vault sells exactly what
+    ///      there is room for, and the hook offers exactly what the vault accepts.
+    function testFuzz_hookFill_staysInTheLimit(uint256 limit_, int256 overShort, uint256 wanted) public {
+        int64 stock = _coreUnits(SEIZE);
+        _setLimit(int64(uint64(bound(limit_, 1, 2 * uint64(stock)))));
+        int64 before = int64(bound(overShort, -_min(stock, 2 * limit), 2 * limit));
         _forceOverShort(before);
-        (uint256 capacity,,,) = hook.quote();
+
+        int64 room = limit;
+        if (before > 0) room = limit - before;
+        if (before > limit || before < -limit) room = 0;
+        int64 most = _min(room, stock);
+        assertEq(_capacity(), _nvdax(most), "all there is room for, and no more");
 
         uint256 clean = vm.snapshotState();
+        wanted = bound(wanted, 1, 3 * _nvdax(_min(limit, stock)));
+        int64 sold = _min(_coreUnits(wanted), most);
         _buy(wanted);
         assertEq(nvdax.balanceOf(buyer), wanted, "the buyer gets all of it");
-        assertLe(SEIZE - vault.inventory(), capacity);
-        assertLe(_overShort(), before > MAX ? before : MAX, "never pushed past the limit");
+        assertEq(vault.inventory(), SEIZE - _nvdax(sold));
+        assertEq(_overShort(), before + sold);
+        if (sold != 0) assertLe(_overShort(), limit, "never sold past the limit");
         vm.revertToState(clean);
 
-        if (capacity < 2e18) _expectVaultRefuses(capacity + 1e15); // 2 NVDA is the most in any case
-        if (capacity != 0) _vaultSells(capacity);
+        bool capped = most == limit || most == stock; // by the size of a fill or by the stock, not by the hedge
+        _expectVaultRefuses(_nvdax(most + 1), capped ? ISeiz3Vault.OverCap.selector : ISeiz3Vault.HedgeDrift.selector);
+        if (most != 0) _vaultSells(_nvdax(most));
     }
 
     /// @dev Purchase after purchase, with HyperCore filling any part of each buy-back: the leftovers don't add up.
-    function testFuzz_hookFill_leftoversNeverAddUp(uint256[8] memory wanted, uint256[8] memory fillBps) public {
+    function testFuzz_hookFill_leftoversNeverAddUp(uint256 limit_, uint256[8] memory wanted, uint256[8] memory fillBps)
+        public
+    {
+        _setLimit(int64(uint64(bound(limit_, 1, uint64(_coreUnits(SEIZE)) / 4)))); // 8 purchases can empty the vault
         for (uint256 i; i < wanted.length; ++i) {
-            _buy(bound(wanted[i], 1e15, 3e18));
-            assertLe(_overShort(), MAX);
+            _buy(bound(wanted[i], unit, unit + 3 * fullFill / 2));
+            assertLe(_overShort(), limit);
             (int64 delta,) = _pending();
-            assertLe(delta, MAX, "no buy-back is larger than one fill");
+            assertLe(delta, limit, "no buy-back is larger than one fill");
             core.setFillBps(uint16(bound(fillBps[i], 0, 10_000)));
             _relay();
             _sync();
-            assertLe(_overShort(), MAX);
+            assertLe(_overShort(), limit);
+            // with no stock left `syncHedge` buys back every unit, and pauses if HyperCore keeps rejecting that
+            if (_coreUnits(vault.inventory()) != 0) assertEq(vault.pauseFlags(), 0);
         }
-        assertEq(vault.pauseFlags(), 0);
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
@@ -189,16 +216,29 @@ contract HookFillDriftTest is RemoteBase {
         );
     }
 
+    /// @dev What the hook offers a buyer right now.
+    function _capacity() internal view returns (uint256 capacity) {
+        (capacity,,,) = hook.quote();
+    }
+
     /// @dev The hook's call to the vault, without the hook's own limit.
     function _vaultSells(uint256 sold) internal {
         vm.prank(address(hook));
         vault.onHookFill(sold, Units.value(sold, CRASH_PX));
     }
 
-    function _expectVaultRefuses(uint256 sold) internal {
+    function _expectVaultRefuses(uint256 sold, bytes4 why) internal {
         vm.prank(address(hook));
-        vm.expectRevert(ISeiz3Vault.HedgeDrift.selector);
+        vm.expectRevert(why);
         vault.onHookFill(sold, Units.value(sold, CRASH_PX));
+    }
+
+    function _setLimit(int64 units) internal {
+        RiskParams.Params memory p = risk.get();
+        p.maxUnhedged = uint64(units);
+        _setRisk(p);
+        limit = units;
+        fullFill = _nvdax(units);
     }
 
     /// @dev HyperCore's short, `units` larger than the stock (smaller if negative), and a snapshot that shows it.
@@ -211,5 +251,13 @@ contract HookFillDriftTest is RemoteBase {
     /// @dev How far HyperCore's short is over the vault's stock, in Core size units.
     function _overShort() internal view returns (int64) {
         return -core.szi(hedge) - _coreUnits(vault.inventory());
+    }
+
+    function _nvdax(int64 units) internal pure returns (uint256) {
+        return Units.fromCoreSize(uint64(units), SZ_DEC);
+    }
+
+    function _min(int64 a, int64 b) internal pure returns (int64) {
+        return a < b ? a : b;
     }
 }
