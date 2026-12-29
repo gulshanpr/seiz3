@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
+import {RiskParams} from "../../src/RiskParams.sol";
 import {Units} from "../../src/libs/Units.sol";
 import {Seiz3HookRemote} from "../../src/remote/Seiz3HookRemote.sol";
 import {RemoteBase} from "./RemoteBase.sol";
@@ -137,12 +139,129 @@ contract SmallHookFillTest is RemoteBase {
         assertEq(_capacity(), smallest, "all that is left");
     }
 
+    /// @dev The hook pays out of the PoolManager's USDC. Too little there for the smallest fill is as good as none.
+    function test_quote_offersNothingWhenThePoolManagerCantPayTheSmallestFill() public {
+        _hold(SEIZE);
+        (, uint256 ask,,) = hook.quote();
+        uint256 cost = Math.mulDiv(smallest, ask, 1e18, Math.Rounding.Ceil);
+        deal(address(usdc), address(pm), cost);
+        assertEq(_capacity(), smallest);
+        deal(address(usdc), address(pm), cost - 1);
+        assertEq(_capacity(), 0);
+    }
+
+    // ─── any price, stock, short, limit and purchase ──────────────────────
+
+    /// @dev One purchase. The hook sells nothing HyperCore wouldn't take a buy-back for, and no less than it could.
+    function testFuzz_purchase_sellsWhatCanBeBoughtBack(
+        uint256 px_,
+        uint256 stock,
+        uint256 short,
+        uint256 limit,
+        uint256 wanted
+    ) public {
+        (stock, short, limit) = _anySetup(px_, stock, short, limit);
+        uint256 capacity = _capacity();
+        wanted = bound(wanted, 1, 2 * stock);
+
+        uint256 clean = vm.snapshotState();
+        _buy(wanted);
+        assertEq(nvdax.balanceOf(buyer), wanted, "the buyer gets all of it");
+        uint256 left = vault.inventory();
+        uint256 sold = stock - left;
+        assertLe(sold, capacity);
+        if (sold != 0) assertGe(Units.value(sold, px), hook.MIN_FILL(), "worth hedging");
+        if (sold != 0 && left != 0) assertGe(Units.value(left, px), hook.MIN_FILL(), "so is the rest");
+        if (sold != 0 && left == 0 && short != 0) {
+            assertGe(_orderValue(gateway.actionCount()), CORE_MINIMUM, "the last buy-back closes the short");
+        }
+        // whole units, as many as asked for, unless that breaks one of the rules above
+        uint256 asked = wanted / UNIT * UNIT;
+        if (asked >= smallest && asked <= capacity && stock - asked >= smallest) assertEq(sold, asked, "all of it");
+
+        _settle();
+        (int64 delta,) = _pending();
+        assertEq(delta, 0, "settled at once");
+        assertEq(vault.pauseFlags(), 0);
+        vm.revertToState(clean);
+
+        if (capacity == 0) return;
+        _buy(capacity);
+        assertEq(vault.inventory(), stock - capacity, "the quote is what one purchase gets");
+    }
+
+    /// @dev Purchase after purchase until the hook has nothing left. HyperCore takes every buy-back, and with room for
+    ///      two of the smallest fills under the limit the hook never gets stuck on a rest it can't sell.
+    function testFuzz_purchases_emptyTheVaultAndCloseTheShort(
+        uint256 px_,
+        uint256 stock,
+        uint256 limit,
+        uint256[6] memory wanted
+    ) public {
+        _setPx(_anyPx(px_));
+        stock = bound(stock, 1, 12) * smallest + bound(stock, 0, smallest / UNIT - 1) * UNIT;
+        _setLimit(bound(limit, 2 * smallest / UNIT, 6 * smallest / UNIT));
+        _hold(stock);
+
+        for (uint256 i; i < wanted.length; ++i) {
+            _buy(bound(wanted[i], 1, stock));
+            _settle();
+            assertEq(core.szi(hedge), -_coreUnits(vault.inventory()), "HyperCore took the order");
+        }
+        while (vault.inventory() != 0) {
+            uint256 capacity = _capacity();
+            assertGt(capacity, 0, "not stuck");
+            _buy(capacity);
+            _settle();
+        }
+        assertEq(core.szi(hedge), 0);
+        assertEq(vault.pauseFlags(), 0);
+    }
+
+    // ─── the minimum ──────────────────────────────────────────────────────
+
+    /// @dev HyperCore's minimum is behind both, so they move together.
+    function test_minFill_isTheVaultsSmallestLiquidation() public view {
+        assertEq(hook.MIN_FILL(), vault.MIN_LIQUIDATION());
+        assertGt(hook.MIN_FILL(), CORE_MINIMUM);
+    }
+
     // ─── helpers ──────────────────────────────────────────────────────────
+
+    /// @dev The vault Idle at any price, with any stock and limit a few times the smallest fill and any short that the
+    ///      vault calls hedged.
+    function _anySetup(uint256 px_, uint256 stock, uint256 short, uint256 limit)
+        internal
+        returns (uint256, uint256, uint256)
+    {
+        _setPx(_anyPx(px_));
+        uint256 few = 5 * smallest / UNIT;
+        stock = bound(stock, smallest / UNIT, few);
+        limit = bound(limit, 1, few);
+        _hold(stock * UNIT);
+        _setLimit(limit);
+        short = bound(short, stock > limit ? stock - limit : 0, stock + limit);
+        _forceShort(short);
+        return (stock * UNIT, short, limit);
+    }
+
+    /// @dev Any price on HyperCore's grid at which the borrower can be liquidated, down to half of that.
+    function _anyPx(uint256 seed) internal pure returns (uint256) {
+        uint256 highest = START_PX * 76 / 77; // borrowed at 76% LTV, liquidatable over 77%
+        uint256 tick = 10 ** SZ_DEC;
+        return bound(seed, highest / 2 / tick, highest / tick - 1) * tick;
+    }
 
     function _setPx(uint256 px_) internal {
         _setPrice(px_);
         px = px_;
         smallest = _smallestFill(px_);
+    }
+
+    function _setLimit(uint256 units) internal {
+        RiskParams.Params memory p = risk.params();
+        p.maxUnhedged = uint64(units);
+        _setRisk(p);
     }
 
     /// @dev The most the vault sells in one go, NVDAx.
