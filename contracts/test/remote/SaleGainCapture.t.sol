@@ -62,10 +62,13 @@ contract FlashLoanSale is IMorphoFlashLoanCallback {
 }
 
 /// @notice Audit finding 3 again (.solidity-auditor/runs/20261223-030250/full-report.md), on the way out: what the vault
-///         earns or loses against the oracle when it sells stock reaches the share price at once, and anyone can make it
-///         sell, by buying through the hook or by calling `unwindStep`.
+///         earned or lost against the oracle when it sold stock used to reach the share price at once, and anyone can
+///         make it sell, by buying through the hook or by calling `unwindStep`. In the first three cases here a buyer got
+///         3.49 of a 3.91 USDC premium back, a caller took 2.59 of the 2.90 USDC a chunk earned, and an LP left its part
+///         of a loss to the others. Gains now vest like a liquidation's discount; losses come out of what still vests.
 contract SaleGainCaptureTest is RemoteBase {
     uint256 internal constant CHUNK = 2e18; // the most one sale can move (maxUnhedged)
+    uint256 internal constant PREMIUM = 3.9086e6; // the hook's 1% after hours on CHUNK at CRASH_PX
     uint256 internal constant PURSE = 500e6; // pays for the stock an attacker buys
 
     address internal whale = makeAddr("whale");
@@ -73,51 +76,55 @@ contract SaleGainCaptureTest is RemoteBase {
 
     function setUp() public override {
         super.setUp();
-        _takeAndHedge(); // 40 NVDAx to sell, after hours
+        _takeAndHedge(); // 40 NVDAx to sell, after hours, and 539 USDC of discount still locked
         attacker = new FlashLoanSale(morpho, vault, swapRouter, key);
         usdc.mint(address(attacker), PURSE);
     }
 
-    /// The hook's after-hours premium is there to pay for buying the short back. A buyer with a flash loan gets it back.
-    function test_buyer_getsMostOfThePremiumBack() public {
-        (, uint256 ask,,) = hook.quote();
-        uint256 premium = Units.value(CHUNK, ask) - Units.value(CHUNK, CRASH_PX);
-        assertEq(premium, 3.9086e6, "1% of 390.86 USDC");
+    // ─── nobody takes a gain, or dodges a loss, by timing a sale ──────────
+
+    /// The hook's after-hours premium is there to pay for buying the short back.
+    function test_buyer_paysTheWholePremium() public {
         uint256 lpBefore = _worth(lp);
+        uint256 locked = vault.lockedGain();
 
         attacker.run(CHUNK, usdc.balanceOf(address(morpho)));
 
         uint256 paid = PURSE - usdc.balanceOf(address(attacker));
         assertEq(nvdax.balanceOf(address(attacker)), CHUNK);
-        assertLt(paid - Units.value(CHUNK, CRASH_PX), premium * 11 / 100, "89% of the premium came back");
-        assertLt(_worth(lp) - lpBefore, premium * 11 / 100, "the LP who holds the stock keeps the rest");
+        assertGe(paid, Units.value(CHUNK, CRASH_PX) + PREMIUM, "a flash loan gets the buyer nothing back");
+        assertEq(vault.lockedGain(), locked + PREMIUM, "the premium is still in the vault");
+
+        _wait(vault.GAIN_VESTING());
+        assertApproxEqAbs(_worth(lp) - lpBefore, locked + PREMIUM, 2, "and goes to the LP who holds the stock");
     }
 
-    /// The same without buying anything: the vault's own sale into the pool earns 0.74% after hours, and whoever calls it
-    /// takes that.
-    function test_anyone_takesTheGainOfAnUnwind() public {
+    /// The same without buying anything: just over the hook's ask, where the bots keep the pool, the vault's own sale
+    /// earns 0.74%.
+    function test_caller_takesNothingOfAnUnwindsGain() public {
         (, uint256 ask,,) = hook.quote();
-        _alignPool(ask * 10_005 / 10_000); // just over the hook's ask, where the bots keep the pool
+        _alignPool(ask * 10_005 / 10_000);
         uint256 idle = usdc.balanceOf(address(vault));
+        uint256 locked = vault.lockedGain();
         uint256 lpBefore = _worth(lp);
 
         attacker.run(0, usdc.balanceOf(address(morpho)));
 
-        uint256 taken = usdc.balanceOf(address(attacker)) - PURSE; // it has repaid the loan
-        uint256 gain = usdc.balanceOf(address(vault)) + taken - idle - Units.value(CHUNK, CRASH_PX);
+        uint256 gain = usdc.balanceOf(address(vault)) - idle - Units.value(CHUNK, CRASH_PX);
         assertGt(gain, 2.9e6, "the vault sold 390.86 USDC of stock for 393.76");
-        assertGt(taken, gain * 89 / 100, "89% of the gain goes to a caller who put in nothing");
-        assertLt(_worth(lp) - lpBefore, gain * 11 / 100);
+        assertLe(usdc.balanceOf(address(attacker)), PURSE, "the caller gets none of it");
+        assertApproxEqAbs(vault.lockedGain(), locked + gain, 1);
+        assertApproxEqAbs(_worth(lp), lpBefore, 1, "it isn't in the share price yet");
     }
 
     /// The mirror image, with the pool under the oracle: an LP leaves, makes the vault sell at a loss, and comes back in
-    /// the same transaction. The LPs who stayed pay its half, while 539 USDC of locked discount is there to pay for it.
-    function test_lp_stepsAroundTheLossOfAnUnwind() public {
+    /// the same transaction. The locked discount pays for the loss, so there is nothing to step around.
+    function test_lp_cannotStepAroundAnUnwindsLoss() public {
         _alignPool(CRASH_PX * 9960 / 10_000);
         uint256 shares = _deposit(whale, vault.totalAssets()); // half of the vault
         uint256 idle = usdc.balanceOf(address(vault));
+        uint256 locked = vault.lockedGain();
         uint256 lpBefore = _worth(lp);
-        uint256 whaleBefore = _worth(whale);
 
         vm.startPrank(whale);
         uint256 out = vault.redeem(shares, whale, whale);
@@ -128,8 +135,7 @@ contract SaleGainCaptureTest is RemoteBase {
 
         uint256 loss = Units.value(CHUNK, CRASH_PX) - (usdc.balanceOf(address(vault)) - idle);
         assertGt(loss, 2.7e6, "0.4% under the oracle, and the 0.3% pool fee");
-        assertApproxEqAbs(_worth(whale), whaleBefore, 1, "the LP who stepped out lost nothing");
-        assertApproxEqAbs(lpBefore - _worth(lp), loss, 1, "and the LP who stayed lost all of it, not half");
-        assertGt(vault.lockedGain(), 539e6);
+        assertApproxEqAbs(vault.lockedGain(), locked - loss, 1);
+        assertApproxEqAbs(_worth(lp), lpBefore, 1, "the LP who stayed doesn't pay for the one who stepped out");
     }
 }

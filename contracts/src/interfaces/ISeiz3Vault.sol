@@ -41,8 +41,12 @@ interface ISeiz3Vault {
     event RiskSet(address risk);
     event MarginDepositDexSet(uint32 dex);
     event ApiWalletAdded(address wallet, string name);
-    /// @param locked every discount still vesting, this one included; all of it is in the share price at `until`
+    /// @param gain what a liquidation or a sale earned at the Core oracle price
+    /// @param locked every gain still vesting, this one included; all of it is in the share price at `until`
     event GainLocked(uint256 gain, uint256 locked, uint256 until);
+    /// @param loss what a sale lost at the Core oracle price, taken out of the gains still vesting
+    /// @param locked what is left of them; at 0, whatever they didn't cover has lowered the share price
+    event LossAbsorbed(uint256 loss, uint256 locked);
 
     // ─── errors ───────────────────────────────────────────────────────────
     error VaultPaused();

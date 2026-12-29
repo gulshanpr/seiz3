@@ -59,8 +59,8 @@ contract Seiz3VaultRemote is
 
     uint256 internal constant BPS = 10_000;
 
-    /// @notice How long a liquidation discount takes to reach the share price. Long enough to unwind the largest
-    ///         default liquidation first (50,000 USDC, 2 NVDA every 5 minutes after hours: about 10 hours).
+    /// @notice How long a gain takes to reach the share price. Long enough to unwind the largest default liquidation
+    ///         first (50,000 USDC, 2 NVDA every 5 minutes after hours: about 10 hours).
     uint256 public constant GAIN_VESTING = 1 days;
 
     // ─── immutable wiring ─────────────────────────────────────────────────
@@ -95,7 +95,7 @@ contract Seiz3VaultRemote is
     // ─── LP state ─────────────────────────────────────────────────────────
     uint256 public queuedShares; // shares waiting in the withdrawal queue (held by the vault itself)
     mapping(address => uint256) public queued;
-    VestingLib.Schedule internal _gains; // liquidation discounts not yet in the share price
+    VestingLib.Schedule internal _gains; // earned on liquidations and sales, not yet in the share price
 
     // ─── callback guards (transient storage) ──────────────────────────────
     bool transient inLiquidation;
@@ -159,7 +159,7 @@ contract Seiz3VaultRemote is
     // ═══ LP accounting ═════════════════════════════════════════════════════
 
     /// @notice idle USDC + Core USDC (xyz account value incl. uPnL, plus Core spot) + inventory × Core oraclePx, less
-    ///         the liquidation discounts still vesting (`lockedGain`).
+    ///         the gains still vesting (`lockedGain`).
     ///         Reverts if the gateway's snapshot is stale, so share math fails closed.
     function totalAssets() public view override returns (uint256 assets) {
         assets = usdc.balanceOf(address(this)) + coreUsdc();
@@ -168,9 +168,9 @@ contract Seiz3VaultRemote is
         assets = Math.saturatingSub(assets, lockedGain());
     }
 
-    /// @notice Liquidation discounts the vault has earned but doesn't count in `totalAssets` yet. They vest over
-    ///         `GAIN_VESTING`: counted at once, a caller could deposit, liquidate and redeem in one transaction and
-    ///         leave with the discount. An LP who exits early leaves its part of this to the LPs who stay.
+    /// @notice What the vault has earned on liquidations and sales but doesn't count in `totalAssets` yet. It vests over
+    ///         `GAIN_VESTING`: counted at once, a caller could deposit, liquidate or make the vault sell, and redeem in
+    ///         one transaction and leave with the gain. An LP who exits early leaves its part to the LPs who stay.
     function lockedGain() public view returns (uint256) {
         return _gains.locked();
     }
@@ -197,9 +197,9 @@ contract Seiz3VaultRemote is
         return _depositsClosed() ? 0 : super.maxMint(receiver);
     }
 
-    /// @dev Closed under a pause, and while more discount is locked than the share price counts: after a near-total
+    /// @dev Closed under a pause, and while more gains are locked than the share price counts: after a near-total
     ///      loss a newcomer would get almost every share for next to nothing, and with them what is still vesting, which
-    ///      is then most of what the LPs have left. It opens again by itself as the discount vests, within a day.
+    ///      is then most of what the LPs have left. It opens again by itself as the gains vest, within a day.
     ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert.
     function _depositsClosed() internal view returns (bool) {
         if (pauseFlags != 0) return true;
@@ -292,10 +292,7 @@ contract Seiz3VaultRemote is
         if (repaidAssets * BPS > seizedValue * (BPS - r.minDiscountBps)) revert DiscountTooLow();
         if (usdc.balanceOf(address(this)) < repaidAssets + r.withdrawReserve) revert ExceedsIdle();
 
-        // the stock enters the share price at cost; what it is worth on top of that vests
-        uint256 discount = seizedValue - repaidAssets; // the floor above keeps repaid ≤ seized value
-        (uint256 locked, uint256 until) = _gains.add(discount, GAIN_VESTING);
-        emit GainLocked(discount, locked, until);
+        _bookTrade(seizedValue, repaidAssets);
 
         hedgeId = id;
         _sendHedge(-int64(Units.toCoreSize(seized, szDecimals)), corePx, 1, r);
@@ -395,7 +392,7 @@ contract Seiz3VaultRemote is
         if (sold == 0) revert NothingSold();
         if (usdcOut * BPS < Units.value(sold, pxUsdc) * (BPS - r.maxSlippageBps)) revert Slippage();
 
-        _afterSale(inv, sold, actual, corePx, r);
+        _afterSale(inv, sold, usdcOut, actual, corePx, r);
         emit Unwound(sold, usdcOut);
     }
 
@@ -417,7 +414,7 @@ contract Seiz3VaultRemote is
         if (usdcIn < Units.value(sold, _corePxUsdc(corePx))) revert Slippage();
 
         nvdax.safeTransfer(address(poolManager), sold);
-        _afterSale(inv, sold, actual, corePx, r);
+        _afterSale(inv, sold, usdcIn, actual, corePx, r);
         emit Unwound(sold, usdcIn);
     }
 
@@ -563,17 +560,41 @@ contract Seiz3VaultRemote is
         emit HedgeSent(delta, wirePx, isBuy, tries, cloid);
     }
 
-    /// @dev After stock left the vault (push or hook fill): book it, restart the cooldown, and buy back the part of
-    ///      the short the remaining stock no longer needs.
-    function _afterSale(uint256 inv, uint256 sold, int64 actual, uint64 corePx, RiskParams.Params memory r) internal {
+    /// @dev After stock left the vault for `usdcIn` (push or hook fill): book it, restart the cooldown, and buy back the
+    ///      part of the short the remaining stock no longer needs.
+    function _afterSale(
+        uint256 inv,
+        uint256 sold,
+        uint256 usdcIn,
+        int64 actual,
+        uint64 corePx,
+        RiskParams.Params memory r
+    ) internal {
         inventory = inv - sold;
         lastUnwindAt = uint64(block.timestamp);
         confirmedShort = actual;
+        _bookTrade(usdcIn, Units.value(sold, _corePxUsdc(corePx)));
 
         int64 gap = _target() - actual; // > 0: short is now bigger than the stock left
         if (gap > 0) {
             hedgeId = _newHedgeId();
             _sendHedge(gap, corePx, 1, r);
+        }
+    }
+
+    /// @dev Anyone can make the vault buy or sell stock, so no trade may move the share price in one step: somebody would
+    ///      hold shares, or stay out, for just that moment. What a trade earns at the Core oracle price is locked and
+    ///      vests; what it loses comes out of the gains still locked, and only the rest lowers the share price.
+    /// @param received value of what the vault got
+    /// @param given value of what it paid
+    function _bookTrade(uint256 received, uint256 given) internal {
+        if (received >= given) {
+            uint256 gain = received - given;
+            (uint256 locked, uint256 until) = _gains.add(gain, GAIN_VESTING);
+            emit GainLocked(gain, locked, until);
+        } else {
+            uint256 loss = given - received;
+            emit LossAbsorbed(loss, _gains.absorb(loss));
         }
     }
 

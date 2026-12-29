@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 /// @notice Releases gains linearly over time instead of all at once, so joining just before a gain and leaving just
@@ -10,7 +11,7 @@ library VestingLib {
 
     struct Schedule {
         uint128 amount; // locked at `start`
-        uint64 start; // when the last gain was added
+        uint64 start; // when `amount` last changed
         uint64 end; // nothing is locked from here on
     }
 
@@ -34,5 +35,13 @@ library VestingLib {
         total = left + gain;
         end = block.timestamp + (total == 0 ? 0 : weighted / total);
         (s.amount, s.start, s.end) = (total.toUint128(), block.timestamp.toUint64(), end.toUint64());
+    }
+
+    /// @notice Take `loss` out of what is still locked, as far as that goes.
+    /// @dev The end stays, so what is left is released more slowly, never faster.
+    /// @return left what is still locked
+    function absorb(Schedule storage s, uint256 loss) internal returns (uint256 left) {
+        left = Math.saturatingSub(locked(s), loss);
+        (s.amount, s.start) = (left.toUint128(), block.timestamp.toUint64());
     }
 }
