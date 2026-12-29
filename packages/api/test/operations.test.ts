@@ -18,14 +18,16 @@ function feed(...transactions: Pick<ActivityEvent, "type" | "args">[][]): Activi
   );
 }
 
+// each in the order the vault and its hook emit it
 const liquidation = (n: number) => [
-  { type: "LiquidationTaken" as const, args: { borrower: "0xb0", seized: nvdax(n), repaid: "1" } },
   { type: "HedgeSent" as const, args: { delta: `-${n}000`, limitPx: "1", tries: 1 } },
+  { type: "LiquidationTaken" as const, args: { borrower: "0xb0", seized: nvdax(n), repaid: "1" } },
 ];
 const unwind = (n: number) => [
-  { type: "Unwound" as const, args: { chunk: nvdax(n), usdcOut: "1" } },
   { type: "HedgeSent" as const, args: { delta: `${n}000`, limitPx: "1", tries: 1 } },
+  { type: "Unwound" as const, args: { chunk: nvdax(n), usdcOut: "1" } },
 ];
+const purchase = (n: number) => [...unwind(n), { type: "InventoryFill" as const, args: {} }];
 const retry = (delta: string) => [
   { type: "HedgeSent" as const, args: { delta, limitPx: "1", tries: 2 } },
 ];
@@ -84,6 +86,52 @@ describe("buildOperations: one confirmation per hedge", () => {
     expect(summary(feed(...overlap, confirmation("-48000")), nvdax(48)).slice(1)).toEqual([
       { id: "UNW-1", orders: ["2000"], confirmedBy: "0x6" },
       { id: "LIQ-2", orders: ["-10000", "-8000"], confirmedBy: "0x6" },
+    ]);
+  });
+});
+
+/** Anyone can call the vault and its hook from a contract, several times in one transaction. */
+describe("buildOperations: several steps in one transaction", () => {
+  it("confirms the last operation, not the purchase that follows the sync", () => {
+    const events = feed(
+      liquidation(40),
+      [...confirmation("-40000"), ...purchase(2)],
+      confirmation("-38000"),
+    );
+
+    expect(summary(events, nvdax(38))).toEqual([
+      { id: "LIQ-1", orders: ["-40000"], confirmedBy: "0x2" },
+      { id: "UNW-1", orders: ["2000"], confirmedBy: "0x3" },
+    ]);
+  });
+
+  it("tells a purchase from the liquidation right behind it", () => {
+    const events = feed(
+      liquidation(40),
+      confirmation("-40000"),
+      [...purchase(2), ...liquidation(10)],
+      confirmation("-48000"),
+    );
+
+    expect(summary(events, nvdax(48))).toEqual([
+      { id: "LIQ-1", orders: ["-40000"], confirmedBy: "0x2" },
+      { id: "UNW-1", orders: ["2000"], confirmedBy: "0x4" },
+      { id: "LIQ-2", orders: ["-10000"], confirmedBy: "0x4" },
+    ]);
+    const { operations } = buildOperations(events, [], BigInt(nvdax(48)));
+    expect(operations.map((o) => o.soldTo)).toEqual([null, "buyer", null]);
+    expect(operations.map((o) => o.held)).toEqual([nvdax(38), "0", nvdax(10)]);
+  });
+
+  it("leaves a retry with its own operation when a liquidation follows it", () => {
+    const events = feed(liquidation(40), confirmation("-40000"), unwind(2), [
+      ...retry("2000"),
+      ...liquidation(10),
+    ]);
+
+    expect(summary(events, nvdax(48)).slice(1)).toEqual([
+      { id: "UNW-1", orders: ["2000", "2000"], confirmedBy: null },
+      { id: "LIQ-2", orders: ["-10000"], confirmedBy: null },
     ]);
   });
 });
