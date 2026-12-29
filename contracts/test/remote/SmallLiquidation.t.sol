@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {MarketParams} from "@morpho-blue/interfaces/IMorpho.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
@@ -32,8 +33,8 @@ contract RivalLiquidator {
 ///         refused. A minimum size alone is not enough: the vault pays for the stock, so any size is free to the caller.
 contract SmallLiquidationTest is RemoteBase {
     uint256 internal constant DUST = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
-    uint256 internal constant SMALLEST = 0.062e18; // the smallest the vault takes at CRASH_PX: $12.12
 
+    uint256 internal smallest; // the smallest liquidation the vault takes at CRASH_PX
     address internal borrower2 = makeAddr("borrower2");
     RivalLiquidator internal rival;
 
@@ -42,6 +43,7 @@ contract SmallLiquidationTest is RemoteBase {
         _openBorrower(borrower2, COLLATERAL, 7600);
         rival = new RivalLiquidator(vault);
         _setPrice(CRASH_PX); // both borrowers can be liquidated
+        smallest = _smallest(CRASH_PX);
     }
 
     // ─── the attack no longer keeps the vault out ─────────────────────────
@@ -49,40 +51,43 @@ contract SmallLiquidationTest is RemoteBase {
     function test_liquidate_refusesDust() public {
         vm.expectRevert(ISeiz3Vault.TooSmall.selector);
         rival.syncAndLiquidate(market, borrower, DUST);
+        vm.expectRevert(ISeiz3Vault.TooSmall.selector);
+        rival.syncAndLiquidate(market, borrower, smallest - DUST);
         assertEq(_pendingDelta(), 0, "the hedge slot is still free");
     }
 
     function test_liquidate_rightAfterTheSmallestLiquidation() public {
-        rival.syncAndLiquidate(market, borrower, SMALLEST);
-        assertEq(_pendingDelta(), -62, "a short is in flight");
+        rival.syncAndLiquidate(market, borrower, smallest);
+        assertEq(_pendingDelta(), -_coreUnits(smallest), "a short is in flight");
 
         uint256 idle = usdc.balanceOf(address(vault));
         _liquidate(SEIZE);
         uint256 repaid = idle - usdc.balanceOf(address(vault));
 
-        assertGt(Units.value(SEIZE, CRASH_PX) - repaid, 500e6, "the vault earns the bonus, not the caller");
-        assertEq(vault.inventory(), SMALLEST + SEIZE);
-        assertEq(_pendingDelta(), -40_062, "both shorts are in flight");
+        uint256 earned = Units.value(SEIZE, CRASH_PX) - repaid;
+        assertApproxEqAbs(earned, _bonus(SEIZE, CRASH_PX), 2, "the vault earns the whole bonus, not the caller");
+        assertEq(vault.inventory(), smallest + SEIZE);
+        assertEq(_pendingDelta(), -_coreUnits(smallest + SEIZE), "both shorts are in flight");
     }
 
     /// @dev `syncHedge` is open to anyone, so the rival can keep the vault from ever being Idle. It liquidates anyway.
     function test_liquidate_whileARivalAlwaysKeepsAShortInFlight() public {
-        rival.syncAndLiquidate(market, borrower, SMALLEST);
+        rival.syncAndLiquidate(market, borrower, smallest);
         for (uint256 i; i < 10; ++i) {
             assertLt(_pendingDelta(), 0, "a short is in flight");
             if (i % 2 == 1) _relay(); // every other round it is filled already, and only the sync is missing
             _liquidateSecond(1e18);
             _relay();
-            rival.syncAndLiquidate(market, borrower, SMALLEST);
+            rival.syncAndLiquidate(market, borrower, smallest);
         }
-        assertEq(vault.inventory(), 10e18 + 11 * SMALLEST);
+        assertEq(vault.inventory(), 10e18 + 11 * smallest);
     }
 
     /// @dev Whatever a rival puts in flight, the vault takes the next position unless that is smaller, or the two go over
     ///      the cap: holding it back takes handing it a bigger one, or half the cap.
     function testFuzz_liquidate_waitsOnlyForABiggerOneOrTheCap(uint256 first, uint256 second, uint256 cap) public {
-        first = bound(first, 62, 80_000);
-        second = bound(second, 62, 80_000);
+        first = bound(first, _minUnits(CRASH_PX), 80_000);
+        second = bound(second, _minUnits(CRASH_PX), 80_000);
         cap = bound(cap, 80_000, 160_000);
         _setCap(Units.value(cap * DUST, CRASH_PX));
         rival.syncAndLiquidate(market, borrower, first * DUST);
@@ -133,7 +138,8 @@ contract SmallLiquidationTest is RemoteBase {
     }
 
     /// @dev The relayer places orders one by one and the sync waits for all of them, so a rival must not be able to queue
-    ///      many. From the smallest liquidation to the default cap of 50,000 USDC it is 12 doublings.
+    ///      many. Every one that joins at least doubles what is in flight, so a run is as long as the number of doublings
+    ///      from the smallest liquidation to the cap: 12, for 12 and 50,000 USDC.
     function test_liquidate_aRunIsShort() public {
         address whale = makeAddr("whale");
         _setPrice(START_PX); // healthy while it borrows
@@ -142,7 +148,8 @@ contract SmallLiquidationTest is RemoteBase {
         usdc.mint(address(vault), 100_000e6);
 
         uint64 before = gateway.actionCount();
-        uint256 units = 62;
+        uint256 first = _minUnits(CRASH_PX);
+        uint256 units = first;
         while (true) {
             try vault.liquidate(market, whale, units * DUST) {
                 units = _abs(_pendingDelta()); // the least that may still join
@@ -151,8 +158,10 @@ contract SmallLiquidationTest is RemoteBase {
                 break;
             }
         }
-        assertEq(gateway.actionCount() - before, 13);
-        assertGt(Units.value(vault.inventory(), CRASH_PX), risk.get().maxLiquidation / 2, "all of it bought at a bonus");
+        uint256 cap = risk.get().maxLiquidation;
+        uint256 capUnits = cap * 10 ** SZ_DEC / CRASH_PX;
+        assertEq(gateway.actionCount() - before, 1 + Math.log2(capUnits / first));
+        assertGt(Units.value(vault.inventory(), CRASH_PX), cap / 2, "all of it bought at a bonus");
 
         _relay();
         _sync();
@@ -186,7 +195,7 @@ contract SmallLiquidationTest is RemoteBase {
         uint256 firstFillBps,
         uint256 secondFillBps
     ) public {
-        first = bound(first, 62, 40_000);
+        first = bound(first, _minUnits(CRASH_PX), 40_000);
         second = bound(second, first, 80_000);
         rival.syncAndLiquidate(market, borrower, first * DUST);
         _liquidateSecond(second * DUST);
@@ -218,8 +227,9 @@ contract SmallLiquidationTest is RemoteBase {
     /// @dev At any price: refused under the minimum, and over it the short clears HyperCore's $10 even at its limit price,
     ///      1% under the oracle and less a size unit.
     function testFuzz_liquidate_everyShortClearsHyperCoresMinimum(uint256 px, uint256 units) public {
-        px = bound(px, 100e3, 213e3) * 1e3; // on HyperCore's price grid
-        units = bound(units, 1, 200);
+        uint256 highest = START_PX * 76 / 77; // borrowed at 76% LTV, liquidatable over 77%
+        px = bound(px, highest / 2e3, highest / 1e3 - 1) * 1e3; // on HyperCore's price grid
+        units = bound(units, 1, 2 * _minUnits(px));
         _setPrice(px);
         if (Units.value(units * DUST, px) < vault.MIN_LIQUIDATION()) {
             vm.expectRevert(ISeiz3Vault.TooSmall.selector);

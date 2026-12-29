@@ -3,8 +3,10 @@ pragma solidity ^0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IMorpho, MarketParams} from "@morpho-blue/interfaces/IMorpho.sol";
 import {MarketParamsLib} from "@morpho-blue/libraries/MarketParamsLib.sol";
+import {LIQUIDATION_CURSOR} from "@morpho-blue/libraries/ConstantsLib.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
@@ -369,6 +371,22 @@ abstract contract RemoteBase is Test {
 
     function _pending() internal view returns (int64 delta, uint8 tries) {
         (delta,,, tries) = vault.pendingHedge();
+    }
+
+    /// @dev The fewest Core size units the vault takes in a liquidation at `px`: worth at least `MIN_LIQUIDATION`.
+    function _minUnits(uint256 px) internal view returns (uint256) {
+        return Math.ceilDiv(vault.MIN_LIQUIDATION() * 10 ** SZ_DEC, px);
+    }
+
+    /// @dev The same in NVDAx.
+    function _smallest(uint256 px) internal view returns (uint256) {
+        return _minUnits(px) * 10 ** (18 - SZ_DEC);
+    }
+
+    /// @dev What a liquidation of `seized` at `px` earns: Morpho asks for value / LIF, and
+    ///      LIF = 1 / (1 - cursor * (1 - LLTV)), under its maximum at this LLTV.
+    function _bonus(uint256 seized, uint256 px) internal pure returns (uint256) {
+        return Units.value(seized, px) * LIQUIDATION_CURSOR * (1 ether - LLTV) / 1e36;
     }
 
     function _coreUnits(uint256 nvdaxAmount) internal pure returns (int64) {

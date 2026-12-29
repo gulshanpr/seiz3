@@ -56,7 +56,6 @@ contract RivalBuyer {
 /// @dev Each test starts with the vault Idle, 40 NVDA of hedged stock on hand and a second borrower under water.
 contract LiquidateDuringBuyBackTest is RemoteBase {
     uint256 internal constant DUST = 1e15; // one Core size unit: 0.001 NVDA, about $0.20
-    uint256 internal constant MIN_UNITS = 62; // the smallest liquidation at CRASH_PX: 0.062 NVDA, $12.12
 
     address internal borrower2 = makeAddr("borrower2");
     RivalBuyer internal rival;
@@ -79,7 +78,8 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         _liquidateSecond(SEIZE);
         uint256 repaid = idle - usdc.balanceOf(address(vault));
 
-        assertGt(Units.value(SEIZE, CRASH_PX) - repaid, 500e6, "the vault earns the bonus, not the buyer");
+        uint256 earned = Units.value(SEIZE, CRASH_PX) - repaid;
+        assertApproxEqAbs(earned, _bonus(SEIZE, CRASH_PX), 2, "the vault earns the whole bonus, not the buyer");
         assertEq(vault.inventory(), SEIZE - DUST + SEIZE);
         assertEq(_pendingDelta(), -40_000, "the hedge in flight is now the short");
     }
@@ -180,7 +180,7 @@ contract LiquidateDuringBuyBackTest is RemoteBase {
         uint256 shortFillBps
     ) public {
         sold = bound(sold, 1, 2000) * DUST; // one fill sells at most maxUnhedged
-        seized = bound(seized, MIN_UNITS, 40_000) * DUST;
+        seized = bound(seized, _minUnits(CRASH_PX), 40_000) * DUST;
         rival.buy(sold);
         _liquidateSecond(seized);
 

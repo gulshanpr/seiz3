@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
@@ -112,8 +113,8 @@ contract HedgeInvariantsTest is RemoteBase {
         assertFalse(heldBackByNothingBigger);
     }
 
-    /// @dev Each short is at least as big as all before it together, so a run that starts at the smallest liquidation
-    ///      (62 units) reaches the cap of 10,000 within 8 orders.
+    /// @dev Each short is at least as big as all before it together, so a run at least doubles with every order on its
+    ///      way from the smallest liquidation to the cap.
     function invariant_atMostOneBuyBackAndAShortRunInFlight() public view {
         uint256 buyBacks;
         uint256 shorts;
@@ -130,7 +131,7 @@ contract HedgeInvariantsTest is RemoteBase {
             ++shorts;
         }
         assertLe(buyBacks, 1);
-        assertLe(shorts, 8);
+        assertLe(shorts, 1 + Math.log2(MAX_SEIZE / _minUnits(CRASH_PX)));
     }
 
     /// @dev Whatever fills late or not at all, and however many liquidations join in, the stock without a short is at most
