@@ -25,6 +25,7 @@ import {RiskParams} from "../RiskParams.sol";
 import {HedgeLib} from "../libs/HedgeLib.sol";
 import {UnwindLib} from "../libs/UnwindLib.sol";
 import {Units} from "../libs/Units.sol";
+import {VestingLib} from "../libs/VestingLib.sol";
 import {HyperCoreGateway} from "./HyperCoreGateway.sol";
 
 /// @title Seiz3VaultRemote
@@ -49,6 +50,7 @@ contract Seiz3VaultRemote is
 {
     using SafeERC20 for IERC20;
     using MarketParamsLib for MarketParams;
+    using VestingLib for VestingLib.Schedule;
 
     // ─── pause flags ──────────────────────────────────────────────────────
     uint8 public constant PAUSE_HEDGE = 1; // hedge not confirmed after maxTries; cleared by a matching sync
@@ -56,6 +58,10 @@ contract Seiz3VaultRemote is
     uint8 public constant PAUSE_OWNER = 4; // emergency stop; only `unpause` clears it
 
     uint256 internal constant BPS = 10_000;
+
+    /// @notice How long a gain takes to reach the share price. Long enough to unwind the largest default liquidation
+    ///         first (50,000 USDC, 2 NVDA every 5 minutes after hours: about 10 hours).
+    uint256 public constant GAIN_VESTING = 1 days;
 
     // ─── immutable wiring ─────────────────────────────────────────────────
     IERC20 public immutable usdc; // 6 dec
@@ -89,6 +95,7 @@ contract Seiz3VaultRemote is
     // ─── LP state ─────────────────────────────────────────────────────────
     uint256 public queuedShares; // shares waiting in the withdrawal queue (held by the vault itself)
     mapping(address => uint256) public queued;
+    VestingLib.Schedule internal _gains; // earned on liquidations and sales, not yet in the share price
 
     // ─── callback guards (transient storage) ──────────────────────────────
     bool transient inLiquidation;
@@ -151,12 +158,21 @@ contract Seiz3VaultRemote is
 
     // ═══ LP accounting ═════════════════════════════════════════════════════
 
-    /// @notice idle USDC + Core USDC (xyz account value incl. uPnL, plus Core spot) + inventory × Core oraclePx.
+    /// @notice idle USDC + Core USDC (xyz account value incl. uPnL, plus Core spot) + inventory × Core oraclePx, less
+    ///         the gains still vesting (`lockedGain`).
     ///         Reverts if the gateway's snapshot is stale, so share math fails closed.
     function totalAssets() public view override returns (uint256 assets) {
         assets = usdc.balanceOf(address(this)) + coreUsdc();
         uint256 inv = inventory;
         if (inv != 0) assets += Units.value(inv, _corePxUsdc(_oraclePx()));
+        assets = Math.saturatingSub(assets, lockedGain());
+    }
+
+    /// @notice What the vault has earned on liquidations and sales but doesn't count in `totalAssets` yet. It vests over
+    ///         `GAIN_VESTING`: counted at once, a caller could deposit, liquidate or make the vault sell, and redeem in
+    ///         one transaction and leave with the gain. An LP who exits early leaves its part to the LPs who stay.
+    function lockedGain() public view returns (uint256) {
+        return _gains.locked();
     }
 
     /// @notice USDC the hedge account holds on HyperCore: account value on the xyz DEX (already includes the short's
@@ -174,11 +190,21 @@ contract Seiz3VaultRemote is
     }
 
     function maxDeposit(address receiver) public view override returns (uint256) {
-        return pauseFlags != 0 ? 0 : super.maxDeposit(receiver);
+        return _depositsClosed() ? 0 : super.maxDeposit(receiver);
     }
 
     function maxMint(address receiver) public view override returns (uint256) {
-        return pauseFlags != 0 ? 0 : super.maxMint(receiver);
+        return _depositsClosed() ? 0 : super.maxMint(receiver);
+    }
+
+    /// @dev Closed under a pause, and while more gains are locked than the share price counts: after a near-total
+    ///      loss a newcomer would get almost every share for next to nothing, and with them what is still vesting, which
+    ///      is then most of what the LPs have left. It opens again by itself as the gains vest, within a day.
+    ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert.
+    function _depositsClosed() internal view returns (bool) {
+        if (pauseFlags != 0) return true;
+        uint256 locked = lockedGain();
+        return locked != 0 && (!gateway.fresh() || locked > totalAssets());
     }
 
     /// @notice Instant withdrawals are capped at idle USDC minus the margin reserve and what queued LPs are owed.
@@ -265,6 +291,8 @@ contract Seiz3VaultRemote is
         uint256 seizedValue = Units.value(seized, _corePxUsdc(corePx));
         if (repaidAssets * BPS > seizedValue * (BPS - r.minDiscountBps)) revert DiscountTooLow();
         if (usdc.balanceOf(address(this)) < repaidAssets + r.withdrawReserve) revert ExceedsIdle();
+
+        _bookTrade(seizedValue, repaidAssets);
 
         hedgeId = id;
         _sendHedge(-int64(Units.toCoreSize(seized, szDecimals)), corePx, 1, r);
@@ -364,7 +392,7 @@ contract Seiz3VaultRemote is
         if (sold == 0) revert NothingSold();
         if (usdcOut * BPS < Units.value(sold, pxUsdc) * (BPS - r.maxSlippageBps)) revert Slippage();
 
-        _afterSale(inv, sold, actual, corePx, r);
+        _afterSale(inv, sold, usdcOut, actual, corePx, r);
         emit Unwound(sold, usdcOut);
     }
 
@@ -386,7 +414,7 @@ contract Seiz3VaultRemote is
         if (usdcIn < Units.value(sold, _corePxUsdc(corePx))) revert Slippage();
 
         nvdax.safeTransfer(address(poolManager), sold);
-        _afterSale(inv, sold, actual, corePx, r);
+        _afterSale(inv, sold, usdcIn, actual, corePx, r);
         emit Unwound(sold, usdcIn);
     }
 
@@ -532,17 +560,41 @@ contract Seiz3VaultRemote is
         emit HedgeSent(delta, wirePx, isBuy, tries, cloid);
     }
 
-    /// @dev After stock left the vault (push or hook fill): book it, restart the cooldown, and buy back the part of
-    ///      the short the remaining stock no longer needs.
-    function _afterSale(uint256 inv, uint256 sold, int64 actual, uint64 corePx, RiskParams.Params memory r) internal {
+    /// @dev After stock left the vault for `usdcIn` (push or hook fill): book it, restart the cooldown, and buy back the
+    ///      part of the short the remaining stock no longer needs.
+    function _afterSale(
+        uint256 inv,
+        uint256 sold,
+        uint256 usdcIn,
+        int64 actual,
+        uint64 corePx,
+        RiskParams.Params memory r
+    ) internal {
         inventory = inv - sold;
         lastUnwindAt = uint64(block.timestamp);
         confirmedShort = actual;
+        _bookTrade(usdcIn, Units.value(sold, _corePxUsdc(corePx)));
 
         int64 gap = _target() - actual; // > 0: short is now bigger than the stock left
         if (gap > 0) {
             hedgeId = _newHedgeId();
             _sendHedge(gap, corePx, 1, r);
+        }
+    }
+
+    /// @dev Anyone can make the vault buy or sell stock, so no trade may move the share price in one step: somebody would
+    ///      hold shares, or stay out, for just that moment. What a trade earns at the Core oracle price is locked and
+    ///      vests; what it loses comes out of the gains still locked, and only the rest lowers the share price.
+    /// @param received value of what the vault got
+    /// @param given value of what it paid
+    function _bookTrade(uint256 received, uint256 given) internal {
+        if (received >= given) {
+            uint256 gain = received - given;
+            (uint256 locked, uint256 until) = _gains.add(gain, GAIN_VESTING);
+            emit GainLocked(gain, locked, until);
+        } else {
+            uint256 loss = given - received;
+            emit LossAbsorbed(loss, _gains.absorb(loss));
         }
     }
 
