@@ -184,7 +184,7 @@ describe("decide: margin shortfall", () => {
   it("still liquidates while unpaused (the keeper can't top up)", () => {
     const state = makeState({
       marginShortfall: USDC(1000),
-      idleUsdc: USDC(10),
+      idleUsdc: USDC(20),
       risk: { withdrawReserve: 0n },
       borrowers: [{ address: BORROWER_A, collateral: NVDAX(1), borrowAssets: USDC(95) }],
     });
@@ -243,10 +243,10 @@ describe("decide: liquidate", () => {
   });
 
   it("caps the repayment at idle USDC above the vault's withdraw reserve", () => {
-    const state = makeState({ idleUsdc: USDC(502), borrowers: [liquidatableBorrower()] });
+    const state = makeState({ idleUsdc: USDC(520), borrowers: [liquidatableBorrower()] });
 
-    // 2 USDC spare − 2 units of rounding, × LIF, at $100
-    expect(decide(state, NOW)).toMatchObject({ seizedAssets: 21_276_570_000_000_000n });
+    // 20 USDC spare − 2 units of rounding, × LIF, at $100
+    expect(decide(state, NOW)).toMatchObject({ seizedAssets: 212_765_930_000_000_000n });
   });
 
   it("moves on to the next borrower when one can't be sized", () => {

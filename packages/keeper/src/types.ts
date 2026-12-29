@@ -267,6 +267,7 @@ export type GuardReason =
   | "size-exceeds-max-liquidation"
   | "size-exceeds-debt"
   | "size-exceeds-cash"
+  | "size-below-minimum"
   | "no-inventory"
   | "cooldown-active";
 

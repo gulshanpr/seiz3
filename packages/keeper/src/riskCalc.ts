@@ -19,9 +19,9 @@
  *
  * Extra rules:
  *   - owner pause => syncHedge (when pending) is the ONLY possible action.
- *   - short pending but not yet syncable => null. Nothing else runs in that tick.
- *   - buy-back pending => a liquidation may still go, as the vault allows it: anyone can keep a buy-back in
- *     flight by buying from the hook. Once its sync is due as well, the two take turns by block.
+ *   - an order pending => a liquidation may still go, as the vault allows it: anyone can keep a buy-back in flight
+ *     by buying from the hook, or a small short by having the vault liquidate a little. Once the sync is due as
+ *     well, the two take turns by block. Only a bigger short, or one being retried, makes a liquidation wait.
  *   - `now` is the block timestamp the state was read at: the contract's clock.
  *   - Checks the keeper can't see from the EVM (pool vs Core price band, Core margin for a new
  *     short) are left to the eth_call simulation. A reverting simulation is skipped, never sent.
@@ -111,6 +111,11 @@ export const PAUSE_HEDGE = 1n;
 export const PAUSE_MARGIN = 2n;
 export const PAUSE_OWNER = 4n;
 
+/** Seiz3VaultRemote.MIN_LIQUIDATION, USDC at the Core oracle: HyperCore rejects orders under $10. */
+export const MIN_LIQUIDATION = 12_000000n;
+/** One Core size unit of xyz:NVDA in NVDAx: 0.001 (szDecimals 3). */
+const CORE_SIZE_UNIT = 10n ** 15n;
+
 /** USDC 6-dec value of `collateral` (18 dec) at a Morpho 1e36 price. */
 export function collateralValueUsdc(collateral: bigint, price: bigint): bigint {
   if (collateral <= 0n || price <= 0n) return 0n;
@@ -185,7 +190,10 @@ export function seizableFor(repayable: bigint, price: bigint, lltv: bigint): big
 export interface SeizeCaps {
   /** Morpho: no more than the borrower posted. */
   readonly collateral: bigint;
-  /** Vault OverCap: the vault prices the cap at the Core oracle, up to oracleBandBps above Morpho's. */
+  /**
+   * Vault OverCap: the vault prices the cap at the Core oracle, up to oracleBandBps above Morpho's, and counts the
+   * shorts still in flight toward it.
+   */
   readonly notional: bigint;
   /** Morpho: the repaid shares can't exceed the borrower's debt shares. */
   readonly debt: bigint;
@@ -193,20 +201,45 @@ export interface SeizeCaps {
   readonly cash: bigint;
 }
 
-export type SizingState = Pick<VaultState, "market" | "risk" | "idleUsdc">;
+export type SizingState = Pick<VaultState, "market" | "risk" | "idleUsdc" | "pendingHedge">;
+
+/** Stock whose short is still in flight, NVDAx. A buy-back in flight is not a short. */
+export function shortInFlight({ pendingHedge }: Pick<VaultState, "pendingHedge">): bigint {
+  return pendingHedge.delta < 0n ? -pendingHedge.delta * CORE_SIZE_UNIT : 0n;
+}
+
+/**
+ * Whether a liquidation has to wait for the short in flight (the vault's HedgePending): for one bigger than its own, and
+ * for any that HyperCore didn't fill and the vault is retrying.
+ */
+export function waitsForShort(seized: bigint, state: Pick<VaultState, "pendingHedge">): boolean {
+  const inFlight = shortInFlight(state);
+  return inFlight > 0n && (state.pendingHedge.tries > 1n || seized < inFlight);
+}
+
+/** The vault's TooSmall, with the Core oracle as far under Morpho's price as its band allows. */
+export function belowMinimum(
+  seized: bigint,
+  { market, risk }: Pick<VaultState, "market" | "risk">,
+): boolean {
+  return (collateralValueUsdc(seized, market.price) * shaveBps(risk)) / BPS < MIN_LIQUIDATION;
+}
+
+/** The vault's band check floors to whole bps, so allow one more than oracleBandBps. */
+function shaveBps(risk: VaultState["risk"]): bigint {
+  return BPS - risk.oracleBandBps - 1n;
+}
 
 export function seizeCaps(borrower: BorrowerState, state: SizingState): SeizeCaps {
   const { price, lltv } = state.market;
-  const { maxLiquidation, oracleBandBps, withdrawReserve } = state.risk;
-  // The vault's band check floors to whole bps, so allow one more than oracleBandBps.
-  const shaveBps = BPS - oracleBandBps - 1n;
-  const notional =
-    price > 0n && shaveBps > 0n
-      ? (((maxLiquidation * shaveBps) / BPS) * MORPHO_PRICE_SCALE) / price
-      : 0n;
+  const { maxLiquidation, withdrawReserve } = state.risk;
+  const shave = shaveBps(state.risk);
+  const cap =
+    price > 0n && shave > 0n ? (((maxLiquidation * shave) / BPS) * MORPHO_PRICE_SCALE) / price : 0n;
+  const inFlight = shortInFlight(state);
   return {
     collateral: borrower.collateral,
-    notional,
+    notional: cap > inFlight ? cap - inFlight : 0n,
     // borrowAssets is rounded up; Morpho's toAssetsDown is at most 1 lower.
     debt: seizableFor(borrower.borrowAssets - 1n, price, lltv),
     // the repayment goes shares-up then assets-up, which can add 2 units
@@ -327,9 +360,9 @@ export function evaluate(state: VaultState, now: bigint): Decision {
   // 1. The retry loop never stops, not even while paused.
   if (pending.delta !== 0n) {
     const wait = syncWait(state, now);
-    // A buy-back in flight doesn't hold back a liquidation. With the sync due too they take turns: the sync may be
-    // waiting for an ask, or the vault refusing the liquidation, and neither may hold up the other.
-    if (pending.delta > 0n && (wait !== null || state.blockNumber % 2n === 0n)) {
+    // An order in flight doesn't hold back a liquidation the vault would take. With the sync due too they take turns:
+    // the sync may be waiting for an ask, or the vault refusing the liquidation, and neither may hold up the other.
+    if (wait !== null || state.blockNumber % 2n === 0n) {
       const liquidation = pickLiquidation(state);
       if (liquidation !== null) return { action: liquidation, reason: "liquidate-ready" };
     }
@@ -381,13 +414,13 @@ function syncWait(state: VaultState, now: bigint): "wait-same-block" | "wait-ord
   return null;
 }
 
-/** The first borrower under water that can be sized; none while the vault is paused. */
+/** The first borrower under water with a size the vault takes; none while the vault is paused. */
 function pickLiquidation(state: VaultState): Action | null {
   if (state.pauseFlags !== 0n) return null;
   for (const borrower of state.borrowers) {
     if (!isLiquidatable(borrower, state.market.price, state.market.lltv)) continue;
     const seizedAssets = maxSeized(borrower, state);
-    if (seizedAssets <= 0n) continue;
+    if (belowMinimum(seizedAssets, state) || waitsForShort(seizedAssets, state)) continue;
     return {
       kind: "liquidate",
       marketId: state.market.id,
@@ -444,7 +477,7 @@ function guardLiquidate(
   state: VaultState,
 ): GuardResult {
   if (state.pauseFlags !== 0n) return fail("vault-paused");
-  if (state.pendingHedge.delta < 0n) return fail("hedge-pending"); // a short in flight; a buy-back doesn't block
+  if (waitsForShort(action.seizedAssets, state)) return fail("hedge-pending");
   if (!sameHex(action.marketId, state.market.id)) return fail("market-mismatch");
 
   const borrower = findBorrower(state.borrowers, action.borrower);
@@ -459,6 +492,7 @@ function guardLiquidate(
   if (action.seizedAssets > caps.notional) return fail("size-exceeds-max-liquidation");
   if (action.seizedAssets > caps.debt) return fail("size-exceeds-debt");
   if (action.seizedAssets > caps.cash) return fail("size-exceeds-cash");
+  if (belowMinimum(action.seizedAssets, state)) return fail("size-below-minimum");
   return ok;
 }
 
