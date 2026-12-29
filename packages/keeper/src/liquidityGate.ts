@@ -22,7 +22,8 @@ export type GateResult = { readonly ok: true } | { readonly ok: false; readonly 
 /**
  * Core size units the vault will buy on HyperCore with this action (0 if it buys nothing). A sync with a buy pending
  * counts the whole pending buy. An unwind buys back the over-short there already is plus the chunk it sells: up to
- * `maxUnhedged`, but the pool's 0.5% impact cap usually stops it far sooner, so the chunk counts at most `chunkUnits`.
+ * `maxUnhedged` together (at that limit it sells nothing), but the pool's 0.5% impact cap usually stops the chunk far
+ * sooner, so it counts at most `chunkUnits`.
  * A partial fill is fine: the rest stays over-short, inside the tolerance, and goes into the next round's buy.
  */
 export function buyNeeded(action: Action, state: VaultState, szDecimals: number, chunkUnits: bigint): bigint {
@@ -31,10 +32,12 @@ export function buyNeeded(action: Action, state: VaultState, szDecimals: number,
   }
   if (action.kind !== "unwindStep") return 0n;
   const held = state.inventory / 10n ** BigInt(18 - szDecimals);
-  const overShort = -held - state.confirmedShort; // > 0: short bigger than the stock
-  let chunk = held < state.risk.maxUnhedged ? held : state.risk.maxUnhedged;
+  const gap = -held - state.confirmedShort; // > 0: short bigger than the stock
+  const overShort = gap > 0n ? gap : 0n;
+  const room = overShort < state.risk.maxUnhedged ? state.risk.maxUnhedged - overShort : 0n;
+  let chunk = held < room ? held : room;
   if (chunk > chunkUnits) chunk = chunkUnits;
-  return (overShort > 0n ? overShort : 0n) + chunk;
+  return overShort + chunk;
 }
 
 /**
