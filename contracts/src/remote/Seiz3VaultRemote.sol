@@ -276,8 +276,8 @@ contract Seiz3VaultRemote is
 
     /// @notice The vault's only way to learn what HyperCore did. Aims at `−inventory`, so a dropped
     ///         liquidation order, a dropped unwind order and a double fill all heal the same way.
-    /// @dev With an order in flight it waits for the gateway to acknowledge it (`settled`): the snapshot it then reads
-    ///      was taken after HyperCore saw the order.
+    /// @dev With orders in flight it waits for the gateway to acknowledge every one (`settled`): the snapshot it then
+    ///      reads was taken after HyperCore saw them.
     function syncHedge() external nonReentrant {
         Pending memory p = pendingHedge;
         RiskParams.Params memory r = risk.get();
@@ -490,11 +490,15 @@ contract Seiz3VaultRemote is
 
     // ═══ internals ═════════════════════════════════════════════════════════
 
-    /// @dev The liquidation pre-checks: not paused, no hedge in flight, allow-listed market, hedge account live,
-    ///      notional ≤ cap, lending oracle within band of the Core oracle, margin for the short after this one.
+    /// @dev The liquidation pre-checks: not paused, no short in flight (so at most one liquidation is unhedged),
+    ///      allow-listed market, hedge account live, notional ≤ cap, lending oracle within band of the Core oracle,
+    ///      margin for the short after this one.
+    ///      A buy-back in flight doesn't block: if it did, anyone could buy a little stock from the hook to keep the
+    ///      vault out of a liquidation and take it themselves. The margin check allows for a buy-back that never
+    ///      fills: `confirmedShort` still counts the short it is closing.
     function _preLiquidate(MarketParams memory mp, uint256 seized) internal returns (uint64 sz, uint64 corePx) {
         if (pauseFlags != 0) revert VaultPaused();
-        if (pendingHedge.delta != 0) revert HedgePending();
+        if (pendingHedge.delta < 0) revert HedgePending();
         if (!marketAllowed[mp.id()]) revert MarketNotAllowed();
 
         RiskParams.Params memory r = risk.get();
@@ -516,8 +520,9 @@ contract Seiz3VaultRemote is
     }
 
     /// @dev Queues one IOC order of `delta` (negative = sell / more short) priced `hedgeCapBps` off the oracle,
-    ///      and records it as the single hedge in flight. Every buy is reduce-only: the vault is only ever short,
-    ///      so a late double fill can never flip it long.
+    ///      and records it as the hedge in flight. A liquidation's short can take the place of a buy-back that is still
+    ///      on its way: `syncHedge` waits for both and aims at `−inventory`, whatever each of them filled.
+    ///      Every buy is reduce-only: the vault is only ever short, so a late double fill can never flip it long.
     function _sendHedge(int64 delta, uint64 corePx, uint8 tries, RiskParams.Params memory r) internal {
         bool isBuy = delta > 0;
         uint64 wirePx = Units.pxToWire(Units.offsetPx(corePx, r.hedgeCapBps, isBuy, szDecimals), szDecimals);

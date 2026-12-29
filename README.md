@@ -73,7 +73,7 @@ The vault's NVDAx/USDC pool carries [`Seiz3HookRemote`](contracts/src/remote/Sei
 Rules:
 
 - **When it fills.** A fill happens under the same rules as `unwindStep`: no owner pause, no hedge in flight, and the short within `maxUnhedged` of −inventory. One fill is at most `maxUnhedged`, on whole Core size units.
-- **When it passes.** The hook sells only when the pool trades at or above its ask, so a buyer never pays more than the curve's price. A fill sets the vault's pending hedge, so the next buyer goes to the curve until `syncHedge` confirms the buy-back.
+- **When it passes.** The hook sells only when the pool trades at or above its ask, so a buyer never pays more than the curve's price. A fill sets the vault's pending hedge, so the next buyer goes to the curve until `syncHedge` confirms the buy-back. The vault's liquidations don't wait for it.
 - **Ask and fee.** Defaults (`setSettings`):
   - spread over the Core oracle: 0.10% while the market is open, 1% after the bell;
   - curve fee: 0.30% while open, 1% after the bell.
@@ -202,6 +202,8 @@ What keeps a round clean (found by auditing the hedge account's HyperCore order 
 
 - **ABIs come from the contracts.** Every call goes through the wagmi-generated ABIs in `@seiz3/shared/abis`, so a renamed function or changed argument list is a type error. Run `pnpm codegen` after changing a contract.
 - **It mirrors the vault's rules, the contract decides.** Pauses, cooldowns and Morpho's liquidation maths (seize no more than the debt and idle USDC can repay) are checked before simulating; an `eth_call` that reverts anyway (pool or lending oracle out of band, low HyperCore margin, stale gateway) is skipped and logged with its error name, not sent and not counted by the breaker.
+- **Losing a race is not a failure.** Anyone may call `syncHedge`, `liquidate` and `unwindStep` or buy from the hook, so another transaction can land between the keeper's simulation and its own. When one of its transactions reverts, the keeper replays the call on the block that mined it: if the vault refuses it there, the result is logged as `overtaken` and the breaker doesn't count it. Otherwise a few dust purchases would be enough to stop the keeper.
+- **A liquidation goes ahead of a buy-back.** With a buy-back in flight the keeper still liquidates. Once that buy-back's sync is due the two take turns, block by block: the sync may be held for an ask and the vault may refuse the liquidation, and neither may starve the other.
 - **Block clock.** Order delays and cooldowns are compared against the latest block's timestamp, the clock the vault uses.
 - **No margin moves.** The hedge account is funded on HyperCore; once its margin is back the keeper syncs to clear a margin pause.
 
@@ -209,6 +211,7 @@ What keeps a round clean (found by auditing the hedge account's HyperCore order 
 
 - **Two ids for one perp.** Orders take the asset id (`750002` for xyz:NVDA on HyperCore testnet); position / oracle reads take the perp index (`650002`). The vault derives the second from the first.
 - **Pausing is three flags.** `PAUSE_HEDGE` (hedge unconfirmed after `maxTries`) and `PAUSE_MARGIN` clear themselves on a good `syncHedge`; `PAUSE_OWNER` only clears on `unpause`. Paused stops liquidations and deposits. `unwindStep` still runs under `PAUSE_MARGIN`, which is how a margin-starved vault raises cash, but never under an owner pause or with a hedge in flight.
+- **A buy-back never holds up a liquidation.** Anyone can start one by buying a little stock through the hook, so `liquidate` waits only for a short in flight; otherwise a buyer could keep the vault out and take the position on Morpho. The new short replaces the buy-back in `pendingHedge`, and one `syncHedge` settles both: it waits for every order to be acknowledged, then compares the whole position with the stock. Hook fills and `unwindStep` still wait for either.
 - **Only allow-listed markets.** Anyone can create a Morpho market with any oracle, so `liquidate` only accepts markets the owner allow-listed (the deploy flow lists market C).
 - **Unwind pricing.** Each chunk's swap stops at a `maxImpactBps` price limit, and `minOut` is checked against the Core oracle, the price the short is bought back at.
 - **The gateway decides freshness.** Every HyperCore read the vault or hook makes goes through the gateway's last snapshot; one older than `maxStateAge` reverts, so share maths, liquidations and hook fills fail closed.

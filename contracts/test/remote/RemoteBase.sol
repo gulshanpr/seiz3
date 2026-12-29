@@ -194,23 +194,28 @@ abstract contract RemoteBase is Test {
 
     // ─── the relayer ──────────────────────────────────────────────────────
 
-    /// @dev Place every unacknowledged order on HyperCore from the hedge account (CoreWriter's limit-order action, as
-    ///      the relayer sends it through Hyperliquid's API), end HyperCore's block, then acknowledge them.
+    /// @dev Place every unacknowledged order on HyperCore, end HyperCore's block, then acknowledge them.
     function _relay() internal {
         uint64 n = gateway.actionCount();
         for (uint64 i = gateway.executedNonce() + 1; i <= n; ++i) {
-            HyperCoreGateway.Order memory o = gateway.orders(i);
-            bytes memory action = abi.encodePacked(
-                uint8(1),
-                HLConstants.LIMIT_ORDER_ACTION,
-                abi.encode(o.asset, o.isBuy, o.limitPx, o.sz, o.reduceOnly, o.tif, o.cloid)
-            );
-            vm.prank(core.CORE_WRITER());
-            core.enqueue(hedge, action);
+            _place(i);
         }
         core.processBlock();
         _nextBlock(5); // a few seconds on the relayer's side; also the default orderDelaySec
         _post(n);
+    }
+
+    /// @dev Send one gateway order to HyperCore from the hedge account (CoreWriter's limit-order action, as the relayer
+    ///      sends it through Hyperliquid's API). It fills when HyperCore's block ends.
+    function _place(uint64 nonce) internal {
+        HyperCoreGateway.Order memory o = gateway.orders(nonce);
+        bytes memory action = abi.encodePacked(
+            uint8(1),
+            HLConstants.LIMIT_ORDER_ACTION,
+            abi.encode(o.asset, o.isBuy, o.limitPx, o.sz, o.reduceOnly, o.tif, o.cloid)
+        );
+        vm.prank(core.CORE_WRITER());
+        core.enqueue(hedge, action);
     }
 
     /// @dev The hedge account as HyperCore shows it a second later, acknowledging orders up to `executed`. (The gateway

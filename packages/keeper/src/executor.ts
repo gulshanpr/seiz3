@@ -3,10 +3,15 @@ import type { PrivateKeyAccount } from "viem/accounts";
 import { seiz3VaultRemoteAbi, iMorphoAbi } from "@seiz3/shared/abis";
 
 import { PAUSE_HEDGE, PAUSE_MARGIN, guards } from "./riskCalc.js";
-import { describeError } from "./riskEngine.js";
+import { describeError, revertOf } from "./riskEngine.js";
 import type { SingleNonceManager } from "./clients.js";
 import type { Action, Config, VaultState } from "./types.js";
 
+/**
+ * `simulation-reverted` and `overtaken` are the vault's own checks saying no, before or after sending. Anyone may call
+ * syncHedge, liquidate and unwindStep or buy from the hook, so another transaction can always get in first: that is
+ * no fault of the keeper's, and the breaker must not count it, or a few cheap purchases would stop the keeper.
+ */
 export type ExecuteResult =
   | { readonly status: "skipped"; readonly reason: string }
   | { readonly status: "simulation-reverted"; readonly reason: string }
@@ -14,6 +19,7 @@ export type ExecuteResult =
   | { readonly status: "dry-run"; readonly gas: bigint }
   | { readonly status: "send-failed"; readonly reason: string }
   | { readonly status: "receipt-timeout"; readonly hash: `0x${string}` }
+  | { readonly status: "overtaken"; readonly hash: `0x${string}`; readonly reason: string }
   | { readonly status: "reverted"; readonly hash: `0x${string}`; readonly reason: string }
   | {
       readonly status: "sent";
@@ -48,9 +54,12 @@ export async function executeAction(params: ExecuteParams): Promise<ExecuteResul
 
   let estimated: bigint;
   try {
-    estimated = await publicClient.estimateContractGas(simulation.request as never);
+    // the simulation's request carries only its function's ABI, which can't name the vault's errors
+    const request = { ...simulation.request, abi: seiz3VaultRemoteAbi };
+    estimated = await publicClient.estimateContractGas(request as never);
   } catch (error) {
-    return { status: "estimate-failed", reason: describeError(error) };
+    const status = refusedByVault(error) ? "simulation-reverted" : "estimate-failed";
+    return { status, reason: describeError(error) };
   }
 
   const withMargin = (estimated * (10_000n + cfg.gasLimitMarginBps)) / 10_000n;
@@ -80,18 +89,33 @@ export async function executeAction(params: ExecuteParams): Promise<ExecuteResul
   }
 
   if (receipt.status !== "success") {
+    // The vault accepted this call a moment ago. If it refuses it on the block that mined it, something got in between;
+    // if it doesn't, the revert is the transaction's own (out of gas, say).
+    try {
+      await simulate(action, publicClient, cfg, account, receipt.blockNumber);
+    } catch (error) {
+      if (refusedByVault(error)) return { status: "overtaken", hash, reason: describeError(error) };
+    }
     return { status: "reverted", hash, reason: "receipt status reverted" };
   }
   return { status: "sent", hash, gas, blockNumber: receipt.blockNumber };
 }
 
+/** The vault ran the call and said no: its revert data came back, which a timeout or a failing RPC never has. */
+function refusedByVault(error: unknown): boolean {
+  const data = revertOf(error)?.raw;
+  return data !== undefined && data !== "0x";
+}
+
+/** On the latest block, or on `blockNumber`. */
 async function simulate(
   action: Action,
   publicClient: PublicClient,
   cfg: Config,
   account: PrivateKeyAccount,
+  blockNumber?: bigint,
 ) {
-  const base = { address: cfg.vault, abi: seiz3VaultRemoteAbi, account } as const;
+  const base = { address: cfg.vault, abi: seiz3VaultRemoteAbi, account, blockNumber } as const;
   switch (action.kind) {
     case "syncHedge":
       return publicClient.simulateContract({ ...base, functionName: "syncHedge" });
@@ -119,6 +143,7 @@ export interface VerifyResult {
   readonly detail: string;
 }
 
+/** Whether a mined action did its job. Other transactions can land right behind it, before `after` is read. */
 export function verifyEffect(before: VaultState, after: VaultState, action: Action): VerifyResult {
   switch (action.kind) {
     case "syncHedge": {
@@ -137,27 +162,34 @@ export function verifyEffect(before: VaultState, after: VaultState, action: Acti
       }
       const cleared = after.pendingHedge.delta === 0n;
       const retried = after.pendingHedge.tries > before.pendingHedge.tries;
+      // a buyer can take stock from the hook right behind the sync, which starts the next buy-back
+      const replaced = after.pendingHedge.sentBlock > before.pendingHedge.sentBlock;
       return {
-        ok: cleared || retried,
+        ok: cleared || retried || replaced,
         detail: cleared
           ? "pending cleared"
           : retried
             ? `tries ${before.pendingHedge.tries} -> ${after.pendingHedge.tries}`
-            : "pending unchanged",
+            : replaced
+              ? `pending cleared, then hedge ${after.pendingHedge.delta} sent`
+              : "pending unchanged",
       };
     }
     case "liquidate": {
       const tookInventory = after.inventory > before.inventory;
-      const sentHedge = after.pendingHedge.delta !== 0n;
+      // its own short, in flight or already confirmed, not a buy-back that was in flight before
+      const sentHedge =
+        after.pendingHedge.sentBlock > before.pendingHedge.sentBlock ||
+        after.confirmedShort < before.confirmedShort;
       return {
         ok: tookInventory && sentHedge,
         detail: `inventory ${before.inventory} -> ${after.inventory}, pending ${after.pendingHedge.delta}`,
       };
     }
     case "unwindStep": {
-      const reduced = after.inventory < before.inventory;
+      // not `inventory`: a liquidation doesn't wait for the buy-back, so it may have added stock since
       return {
-        ok: reduced,
+        ok: after.lastUnwindAt > before.lastUnwindAt,
         detail: `inventory ${before.inventory} -> ${after.inventory}`,
       };
     }

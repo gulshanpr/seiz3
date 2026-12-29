@@ -277,6 +277,19 @@ async function main(): Promise<void> {
         });
         return;
       }
+      case "overtaken": {
+        // Mined, but another transaction had changed the vault first. The keeper's own checks passed, so this doesn't
+        // count toward the breaker either; MAX_ACTIONS_PER_MINUTE still limits the gas it can cost.
+        metrics.inc("seiz3_keeper_overtaken_total", { action: decision.action.kind });
+        telemetry.decision(decision.action.kind, "overtaken");
+        logDecision(state, scan, decision, "overtaken", execution.hash, {
+          reason: execution.reason,
+          latencyMs: result.latencyMs,
+          engineVersion: decision.engineVersion,
+          confidenceBps: decision.confidenceBps,
+        });
+        return;
+      }
       case "dry-run": {
         metrics.inc("seiz3_keeper_dry_runs_total", { action: decision.action.kind });
         telemetry.decision(decision.action.kind, "dry-run");

@@ -19,7 +19,9 @@
  *
  * Extra rules:
  *   - owner pause => syncHedge (when pending) is the ONLY possible action.
- *   - pending but not yet syncable => null. Nothing else runs in that tick.
+ *   - short pending but not yet syncable => null. Nothing else runs in that tick.
+ *   - buy-back pending => a liquidation may still go, as the vault allows it: anyone can keep a buy-back in
+ *     flight by buying from the hook. Once its sync is due as well, the two take turns by block.
  *   - `now` is the block timestamp the state was read at: the contract's clock.
  *   - Checks the keeper can't see from the EVM (pool vs Core price band, Core margin for a new
  *     short) are left to the eth_call simulation. A reverting simulation is skipped, never sent.
@@ -324,13 +326,16 @@ export function evaluate(state: VaultState, now: bigint): Decision {
 
   // 1. The retry loop never stops, not even while paused.
   if (pending.delta !== 0n) {
-    if (state.blockNumber <= pending.sentBlock) {
-      return { action: null, reason: "wait-same-block" };
+    const wait = syncWait(state, now);
+    // A buy-back in flight doesn't hold back a liquidation. With the sync due too they take turns: the sync may be
+    // waiting for an ask, or the vault refusing the liquidation, and neither may hold up the other.
+    if (pending.delta > 0n && (wait !== null || state.blockNumber % 2n === 0n)) {
+      const liquidation = pickLiquidation(state);
+      if (liquidation !== null) return { action: liquidation, reason: "liquidate-ready" };
     }
-    if (now < pending.sentAt + state.risk.orderDelaySec) {
-      return { action: null, reason: "wait-order-delay" };
-    }
-    return { action: { kind: "syncHedge" }, reason: "sync-ready" };
+    return wait === null
+      ? { action: { kind: "syncHedge" }, reason: "sync-ready" }
+      : { action: null, reason: wait };
   }
 
   // Only the owner's `unpause` clears an owner pause.
@@ -345,22 +350,8 @@ export function evaluate(state: VaultState, now: bigint): Decision {
   }
 
   // 3. New liquidation, only when not paused.
-  if (state.pauseFlags === 0n) {
-    for (const borrower of state.borrowers) {
-      if (!isLiquidatable(borrower, state.market.price, state.market.lltv)) continue;
-      const seizedAssets = maxSeized(borrower, state);
-      if (seizedAssets <= 0n) continue;
-      return {
-        action: {
-          kind: "liquidate",
-          marketId: state.market.id,
-          borrower: borrower.address,
-          seizedAssets,
-        },
-        reason: "liquidate-ready",
-      };
-    }
-  }
+  const liquidation = pickLiquidation(state);
+  if (liquidation !== null) return { action: liquidation, reason: "liquidate-ready" };
 
   // 4. Unwind inventory in small chunks. Under a margin pause this is how the vault raises cash.
   if (state.inventory > 0n) {
@@ -380,6 +371,31 @@ export function evaluate(state: VaultState, now: bigint): Decision {
   }
 
   return { action: null, reason: "idle" };
+}
+
+/** Why the pending order can't be synced yet, by the vault's own timing; null once it can. */
+function syncWait(state: VaultState, now: bigint): "wait-same-block" | "wait-order-delay" | null {
+  const { sentBlock, sentAt } = state.pendingHedge;
+  if (state.blockNumber <= sentBlock) return "wait-same-block";
+  if (now < sentAt + state.risk.orderDelaySec) return "wait-order-delay";
+  return null;
+}
+
+/** The first borrower under water that can be sized; none while the vault is paused. */
+function pickLiquidation(state: VaultState): Action | null {
+  if (state.pauseFlags !== 0n) return null;
+  for (const borrower of state.borrowers) {
+    if (!isLiquidatable(borrower, state.market.price, state.market.lltv)) continue;
+    const seizedAssets = maxSeized(borrower, state);
+    if (seizedAssets <= 0n) continue;
+    return {
+      kind: "liquidate",
+      marketId: state.market.id,
+      borrower: borrower.address,
+      seizedAssets,
+    };
+  }
+  return null;
 }
 
 /**
@@ -428,7 +444,7 @@ function guardLiquidate(
   state: VaultState,
 ): GuardResult {
   if (state.pauseFlags !== 0n) return fail("vault-paused");
-  if (state.pendingHedge.delta !== 0n) return fail("hedge-pending");
+  if (state.pendingHedge.delta < 0n) return fail("hedge-pending"); // a short in flight; a buy-back doesn't block
   if (!sameHex(action.marketId, state.market.id)) return fail("market-mismatch");
 
   const borrower = findBorrower(state.borrowers, action.borrower);

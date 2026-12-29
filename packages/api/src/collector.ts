@@ -182,7 +182,8 @@ export class Collector {
     };
 
     const { operations, opOf } = buildOperations(this.logs.all, this.fills, vault.inventory);
-    const opByTx = new Map(operations.filter((o) => o.txHash !== "").map((o) => [o.txHash.toLowerCase(), o.id]));
+    const liquidations = operations.filter((o) => o.kind === "liquidation" && o.txHash !== "");
+    const opByTx = new Map(liquidations.map((o) => [o.txHash.toLowerCase(), o.id]));
     const kept = operations.length > OPERATIONS_KEPT + 1 ? operations.slice(-OPERATIONS_KEPT) : operations;
     const zero = operations[0]?.id === "LIQ-0" && kept[0]?.id !== "LIQ-0" ? [operations[0]] : [];
 

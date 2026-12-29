@@ -74,7 +74,7 @@ describe("guards: syncHedge", () => {
 });
 
 describe("guards: pauses and pending hedges, as the vault applies them", () => {
-  it("liquidate refuses any pause and any pending hedge", () => {
+  it("liquidate refuses any pause and a short in flight, but not a buy-back", () => {
     const borrowers = [liquidatableBorrower()];
     for (const pauseFlags of [PAUSE_HEDGE, PAUSE_MARGIN, PAUSE_OWNER]) {
       expect(guards(liquidateAction(), makeState({ pauseFlags, borrowers }), NOW)).toEqual({
@@ -85,6 +85,8 @@ describe("guards: pauses and pending hedges, as the vault applies them", () => {
     expect(
       guards(liquidateAction(), makeState({ pendingHedge: readyPending(), borrowers }), NOW),
     ).toEqual({ ok: false, reason: "hedge-pending" });
+    const buyingBack = makeState({ pendingHedge: readyPending({ delta: 1n }), borrowers });
+    expect(guards(liquidateAction(), buyingBack, NOW).ok).toBe(true);
   });
 
   it("unwindStep refuses only an owner pause, plus any pending hedge", () => {
@@ -94,9 +96,11 @@ describe("guards: pauses and pending hedges, as the vault applies them", () => {
       ok: false,
       reason: "vault-paused",
     });
-    expect(
-      guards(unwindAction, makeState({ inventory, pendingHedge: readyPending() }), NOW),
-    ).toEqual({ ok: false, reason: "hedge-pending" });
+    for (const delta of [-10_000n, 1n]) {
+      expect(
+        guards(unwindAction, makeState({ inventory, pendingHedge: readyPending({ delta }) }), NOW),
+      ).toEqual({ ok: false, reason: "hedge-pending" });
+    }
   });
 });
 
