@@ -81,7 +81,7 @@ contract WithdrawQueueInvariantsTest is RemoteBase {
 
     // ─── what moves the money and the share price ─────────────────────────
 
-    /// @dev Spends idle USDC, also what the queue is owed (audit finding 16).
+    /// @dev Spends idle USDC, but never what the queue is owed (audit finding 16).
     function doLiquidate(uint256 units) external {
         vm.prank(keeper);
         vault.liquidate(market, risky, bound(units, _minUnits(CRASH_PX), 200_000) * UNIT);
