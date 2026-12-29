@@ -4,7 +4,9 @@ pragma solidity ^0.8.28;
 import {MarketParams} from "@morpho-blue/interfaces/IMorpho.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
+import {RiskParams} from "../../src/RiskParams.sol";
 import {Units} from "../../src/libs/Units.sol";
+import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
 import {Seiz3VaultRemote} from "../../src/remote/Seiz3VaultRemote.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
@@ -76,7 +78,172 @@ contract SmallLiquidationTest is RemoteBase {
         assertEq(vault.inventory(), 10e18 + 11 * SMALLEST);
     }
 
+    /// @dev Whatever a rival puts in flight, the vault takes the next position unless that is smaller, or the two go over
+    ///      the cap: holding it back takes handing it a bigger one, or half the cap.
+    function testFuzz_liquidate_waitsOnlyForABiggerOneOrTheCap(uint256 first, uint256 second, uint256 cap) public {
+        first = bound(first, 62, 80_000);
+        second = bound(second, 62, 80_000);
+        cap = bound(cap, 80_000, 160_000);
+        _setCap(Units.value(cap * DUST, CRASH_PX));
+        rival.syncAndLiquidate(market, borrower, first * DUST);
+
+        if (second < first) vm.expectRevert(ISeiz3Vault.HedgePending.selector);
+        else if (first + second > cap) vm.expectRevert(ISeiz3Vault.OverCap.selector);
+        _liquidateSecond(second * DUST);
+    }
+
+    // ─── a run of liquidations is as safe as one ──────────────────────────
+
+    function test_liquidate_aRunSharesOneCap() public {
+        _setCap(Units.value(60e18, CRASH_PX));
+        _liquidate(20e18);
+        _liquidateSecond(20e18);
+
+        vm.prank(keeper);
+        vm.expectRevert(ISeiz3Vault.OverCap.selector);
+        vault.liquidate(market, borrower2, 40e18);
+
+        _relay();
+        vm.prank(keeper);
+        vm.expectRevert(ISeiz3Vault.OverCap.selector);
+        vault.liquidate(market, borrower2, 40e18); // the shorts filled, but only a sync tells the vault
+
+        _sync();
+        _liquidateSecond(40e18);
+    }
+
+    /// @dev HyperCore may still show no short at all, so the ones on their way need margin next to the new one.
+    function test_liquidate_needsMarginForTheShortsInFlight() public {
+        RiskParams.Params memory r = risk.get();
+        uint256 marginFor60 =
+            Units.value(60e18, CRASH_PX) * (10_000 + r.marginBufferBps) / (uint256(r.leverage) * 10_000);
+        core.forceDexBalance(hedge, uint64(marginFor60));
+        _post(gateway.executedNonce());
+        _liquidate(20e18);
+
+        vm.prank(keeper);
+        vm.expectRevert(ISeiz3Vault.LowMargin.selector);
+        vault.liquidate(market, borrower2, 40e18 + DUST);
+
+        _liquidateSecond(40e18);
+        _relay();
+        _sync();
+        assertEq(vault.confirmedShort(), -60_000);
+        assertEq(vault.pauseFlags(), 0, "the account carries both");
+    }
+
+    /// @dev The relayer places orders one by one and the sync waits for all of them, so a rival must not be able to queue
+    ///      many. From the smallest liquidation to the default cap of 50,000 USDC it is 12 doublings.
+    function test_liquidate_aRunIsShort() public {
+        address whale = makeAddr("whale");
+        _setPrice(START_PX); // healthy while it borrows
+        _openBorrower(whale, 1000e18, 7600);
+        _setPrice(CRASH_PX);
+        usdc.mint(address(vault), 100_000e6);
+
+        uint64 before = gateway.actionCount();
+        uint256 units = 62;
+        while (true) {
+            try vault.liquidate(market, whale, units * DUST) {
+                units = _abs(_pendingDelta()); // the least that may still join
+            } catch (bytes memory err) {
+                assertEq(bytes4(err), ISeiz3Vault.OverCap.selector);
+                break;
+            }
+        }
+        assertEq(gateway.actionCount() - before, 13);
+        assertGt(Units.value(vault.inventory(), CRASH_PX), risk.get().maxLiquidation / 2, "all of it bought at a bonus");
+
+        _relay();
+        _sync();
+        assertEq(_pendingDelta(), 0, "one sync settles the run");
+    }
+
+    /// @dev HyperCore didn't fill the last short. Buying more would also restart the count of `tries` that pauses the vault.
+    function test_liquidate_waitsForAShortBeingRetried() public {
+        _liquidate(20e18);
+        core.setDropNext(1);
+        _relay();
+        _sync();
+        (int64 delta, uint8 tries) = _pending();
+        assertEq(delta, -20_000);
+        assertEq(tries, 2);
+
+        vm.prank(keeper);
+        vm.expectRevert(ISeiz3Vault.HedgePending.selector);
+        vault.liquidate(market, borrower2, SEIZE);
+
+        _relay();
+        _sync();
+        _liquidateSecond(SEIZE);
+    }
+
+    /// @dev HyperCore may fill, part-fill or reject each order on its own. The sync aims at the stock, and one more order
+    ///      gets there.
+    function testFuzz_syncHedge_healsWhateverARunFilled(
+        uint256 first,
+        uint256 second,
+        uint256 firstFillBps,
+        uint256 secondFillBps
+    ) public {
+        first = bound(first, 62, 40_000);
+        second = bound(second, first, 80_000);
+        rival.syncAndLiquidate(market, borrower, first * DUST);
+        _liquidateSecond(second * DUST);
+        int64 target = -int64(uint64(first + second));
+        assertEq(_pendingDelta(), target, "everything in flight");
+
+        uint64 n = gateway.actionCount();
+        _placeAndFill(n - 1, bound(firstFillBps, 0, 10_000));
+        _placeAndFill(n, bound(secondFillBps, 0, 10_000));
+        core.setFillBps(10_000);
+        _nextBlock(5);
+        _post(n);
+
+        int64 gap = target - core.szi(hedge);
+        _sync();
+        if (_pendingDelta() != 0) {
+            assertEq(_pendingDelta(), gap, "asks for exactly what is missing");
+            _relay();
+            _sync();
+        }
+        assertEq(_pendingDelta(), 0, "settled");
+        assertEq(vault.confirmedShort(), core.szi(hedge));
+        assertLe(_abs(target - core.szi(hedge)), risk.get().maxUnhedged);
+        assertEq(vault.pauseFlags(), 0);
+    }
+
+    // ─── the minimum ──────────────────────────────────────────────────────
+
+    /// @dev At any price: refused under the minimum, and over it the short clears HyperCore's $10 even at its limit price,
+    ///      1% under the oracle and less a size unit.
+    function testFuzz_liquidate_everyShortClearsHyperCoresMinimum(uint256 px, uint256 units) public {
+        px = bound(px, 100e3, 213e3) * 1e3; // on HyperCore's price grid
+        units = bound(units, 1, 200);
+        _setPrice(px);
+        if (Units.value(units * DUST, px) < vault.MIN_LIQUIDATION()) {
+            vm.expectRevert(ISeiz3Vault.TooSmall.selector);
+            vault.liquidate(market, borrower, units * DUST);
+            return;
+        }
+        vault.liquidate(market, borrower, units * DUST);
+        HyperCoreGateway.Order memory o = gateway.orders(gateway.actionCount());
+        assertGe(uint256(o.sz) * o.limitPx, 10e16, "size x price, each with 8 decimals");
+    }
+
     // ─── helpers ──────────────────────────────────────────────────────────
+
+    function _setCap(uint256 usdc6) internal {
+        RiskParams.Params memory r = risk.params();
+        r.maxLiquidation = usdc6;
+        _setRisk(r);
+    }
+
+    function _placeAndFill(uint64 nonce, uint256 fillBps) internal {
+        core.setFillBps(uint16(fillBps));
+        _place(nonce);
+        core.processBlock();
+    }
 
     function _liquidateSecond(uint256 seized) internal {
         vm.prank(keeper);
