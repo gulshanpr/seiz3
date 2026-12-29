@@ -181,7 +181,7 @@ abstract contract RemoteBase is Test {
         return POOL_DEPTH;
     }
 
-    function _seedPool() internal {
+    function _seedPool() internal virtual {
         seeder.initialize(key, UnwindLib.sqrtPriceAt(START_PX, nvdax0));
         _addLiquidity(_poolDepth(), 1000, bytes32(0));
     }
