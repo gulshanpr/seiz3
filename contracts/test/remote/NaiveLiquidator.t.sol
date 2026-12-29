@@ -40,7 +40,7 @@ contract NaiveLiquidatorTest is RemoteBase {
         vm.prank(keeper);
         vault.liquidate(market, borrower2, SEIZE);
         assertEq(vault.totalAssets(), before, "bought at a discount: no loss, and the gain is not in the price yet");
-        assertGt(vault.lockedDiscount(), 0, "it vests");
+        assertGt(vault.lockedGain(), 0, "it vests");
         assertEq(vault.inventory(), SEIZE, "nothing dumped into the thin pool");
     }
 

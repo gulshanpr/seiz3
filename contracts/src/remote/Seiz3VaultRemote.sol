@@ -61,7 +61,7 @@ contract Seiz3VaultRemote is
 
     /// @notice How long a liquidation discount takes to reach the share price. Long enough to unwind the largest
     ///         default liquidation first (50,000 USDC, 2 NVDA every 5 minutes after hours: about 10 hours).
-    uint256 public constant DISCOUNT_VESTING = 1 days;
+    uint256 public constant GAIN_VESTING = 1 days;
 
     // ─── immutable wiring ─────────────────────────────────────────────────
     IERC20 public immutable usdc; // 6 dec
@@ -95,7 +95,7 @@ contract Seiz3VaultRemote is
     // ─── LP state ─────────────────────────────────────────────────────────
     uint256 public queuedShares; // shares waiting in the withdrawal queue (held by the vault itself)
     mapping(address => uint256) public queued;
-    VestingLib.Schedule internal _discounts; // liquidation discounts not yet in the share price
+    VestingLib.Schedule internal _gains; // liquidation discounts not yet in the share price
 
     // ─── callback guards (transient storage) ──────────────────────────────
     bool transient inLiquidation;
@@ -159,20 +159,20 @@ contract Seiz3VaultRemote is
     // ═══ LP accounting ═════════════════════════════════════════════════════
 
     /// @notice idle USDC + Core USDC (xyz account value incl. uPnL, plus Core spot) + inventory × Core oraclePx, less
-    ///         the liquidation discounts still vesting (`lockedDiscount`).
+    ///         the liquidation discounts still vesting (`lockedGain`).
     ///         Reverts if the gateway's snapshot is stale, so share math fails closed.
     function totalAssets() public view override returns (uint256 assets) {
         assets = usdc.balanceOf(address(this)) + coreUsdc();
         uint256 inv = inventory;
         if (inv != 0) assets += Units.value(inv, _corePxUsdc(_oraclePx()));
-        assets = Math.saturatingSub(assets, lockedDiscount());
+        assets = Math.saturatingSub(assets, lockedGain());
     }
 
     /// @notice Liquidation discounts the vault has earned but doesn't count in `totalAssets` yet. They vest over
-    ///         `DISCOUNT_VESTING`: counted at once, a caller could deposit, liquidate and redeem in one transaction and
+    ///         `GAIN_VESTING`: counted at once, a caller could deposit, liquidate and redeem in one transaction and
     ///         leave with the discount. An LP who exits early leaves its part of this to the LPs who stay.
-    function lockedDiscount() public view returns (uint256) {
-        return _discounts.locked();
+    function lockedGain() public view returns (uint256) {
+        return _gains.locked();
     }
 
     /// @notice USDC the hedge account holds on HyperCore: account value on the xyz DEX (already includes the short's
@@ -203,7 +203,7 @@ contract Seiz3VaultRemote is
     ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert.
     function _depositsClosed() internal view returns (bool) {
         if (pauseFlags != 0) return true;
-        uint256 locked = lockedDiscount();
+        uint256 locked = lockedGain();
         return locked != 0 && (!gateway.fresh() || locked > totalAssets());
     }
 
@@ -294,8 +294,8 @@ contract Seiz3VaultRemote is
 
         // the stock enters the share price at cost; what it is worth on top of that vests
         uint256 discount = seizedValue - repaidAssets; // the floor above keeps repaid ≤ seized value
-        (uint256 locked, uint256 until) = _discounts.add(discount, DISCOUNT_VESTING);
-        emit DiscountLocked(discount, locked, until);
+        (uint256 locked, uint256 until) = _gains.add(discount, GAIN_VESTING);
+        emit GainLocked(discount, locked, until);
 
         hedgeId = id;
         _sendHedge(-int64(Units.toCoreSize(seized, szDecimals)), corePx, 1, r);

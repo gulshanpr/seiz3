@@ -130,6 +130,6 @@ contract SaleGainCaptureTest is RemoteBase {
         assertGt(loss, 2.7e6, "0.4% under the oracle, and the 0.3% pool fee");
         assertApproxEqAbs(_worth(whale), whaleBefore, 1, "the LP who stepped out lost nothing");
         assertApproxEqAbs(lpBefore - _worth(lp), loss, 1, "and the LP who stayed lost all of it, not half");
-        assertGt(vault.lockedDiscount(), 539e6);
+        assertGt(vault.lockedGain(), 539e6);
     }
 }
