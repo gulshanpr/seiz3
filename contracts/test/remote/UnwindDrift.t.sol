@@ -231,7 +231,7 @@ contract UnwindDriftTest is RemoteBase {
             core.setFillBps(uint16(bound(fillBps[i], 0, 10_000)));
             _settle();
             assertLe(_overShort(), limit);
-            // with no stock left even one unit of short is too much, so there a retry may pause the vault
+            // with no stock left the short has to be closed, so there a retry may pause the vault
             if (_stockUnits() != 0) assertEq(vault.pauseFlags(), 0);
         }
 
@@ -246,7 +246,8 @@ contract UnwindDriftTest is RemoteBase {
             _unwind();
             _settle();
         }
-        assertEq(core.szi(hedge), 0, "flat");
+        // flat, unless HyperCore left so little of the last buy-back unfilled that no order can close it
+        assertLt(Units.value(_nvdax(-core.szi(hedge)), CRASH_PX), vault.MIN_LIQUIDATION());
         assertEq(vault.pauseFlags(), 0);
     }
 

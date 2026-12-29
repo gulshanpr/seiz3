@@ -196,7 +196,7 @@ contract Seiz3HookRemote is IHooks, Ownable {
 
     /// @dev The most of `wanted` NVDAx (at most the stock) the vault can sell with buy-backs that HyperCore takes, in
     ///      whole Core size units. The sale has to be worth `MIN_FILL`. So does what is left to buy back after it: the
-    ///      last buy-back closes the whole short, and `syncHedge` pauses the vault if HyperCore keeps rejecting it.
+    ///      last buy-back closes the whole short, and if HyperCore rejects it the vault is left with a short and no stock.
     function _hedgeable(uint256 wanted) internal view returns (uint256) {
         uint8 dec = szDecimals;
         uint256 smallest = Math.ceilDiv(MIN_FILL * 10 ** dec, Units.pxToUsdc(_oraclePx(), dec)); // Core size units

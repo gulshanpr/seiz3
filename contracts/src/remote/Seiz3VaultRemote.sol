@@ -352,7 +352,7 @@ contract Seiz3VaultRemote is
         uint64 corePx = _oraclePx();
         _checkMargin(actual, corePx, r);
 
-        if (_isHedged(target, gap, r)) {
+        if (_isHedged(target, gap, corePx, r)) {
             if (p.delta != 0) {
                 delete pendingHedge;
                 emit HedgeConfirmed(actual, target);
@@ -729,11 +729,17 @@ contract Seiz3VaultRemote is
         return -int64(Units.toCoreSize(inventory, szDecimals));
     }
 
-    /// @dev With stock left, a gap within maxUnhedged is hedged. With none, only a fully closed short is. Stock
-    ///      under one Core size unit counts as none: a hook fill sells whole units and can leave that dust behind,
+    /// @dev With stock left, a gap within maxUnhedged is hedged. With none, the short has to be closed, or worth too little
+    ///      for HyperCore to take an order: retrying that would only pause the vault. Such a rest doesn't add up: the
+    ///      next liquidation's buy-backs cover it too, and so does a sync once the price has made it big enough.
+    ///      Stock under one Core size unit counts as none: a hook fill sells whole units and can leave that dust behind,
     ///      and no order can hedge it (the keeper reads it the same way).
-    function _isHedged(int64 target, int64 gap, RiskParams.Params memory r) internal pure returns (bool) {
-        return target == 0 ? gap == 0 : _abs(gap) <= r.maxUnhedged;
+    function _isHedged(int64 target, int64 gap, uint64 corePx, RiskParams.Params memory r)
+        internal
+        view
+        returns (bool)
+    {
+        return target == 0 ? _shortNotional(gap, _corePxUsdc(corePx)) < MIN_LIQUIDATION : _abs(gap) <= r.maxUnhedged;
     }
 
     /// @dev The Core oracle through the gateway; 0 means unknown, as with the oraclePx precompile.
@@ -748,9 +754,11 @@ contract Seiz3VaultRemote is
         return v > 0 ? uint256(uint64(v)) : 0;
     }
 
+    /// @dev With no stock and no order in flight, a short that is still open is one `_isHedged` found too small to close.
+    ///      It can stay open for long, so it doesn't hold the reserve back from the LPs.
     function _freeIdle() internal view returns (uint256) {
         uint256 idle = usdc.balanceOf(address(this));
-        bool exposed = inventory != 0 || confirmedShort != 0 || pendingHedge.delta != 0;
+        bool exposed = inventory != 0 || pendingHedge.delta != 0;
         uint256 reserve = exposed ? risk.get().withdrawReserve : 0;
         return idle > reserve ? idle - reserve : 0;
     }
