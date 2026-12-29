@@ -2,15 +2,13 @@
 
 Follow-ups outside the contracts (keeper, relayer, API, bots, web) that came up while fixing the audit findings. Remove an entry once it is fixed.
 
-## A buyer who returns after every sync still blocks the unwind
+## The swap card promises vault stock for purchases the hook sends to the curve
 
-Came up with audit finding 07 (a very small hook purchase restarts the unwind cooldown). Unlike most other entries, the fix belongs in the contracts: it is audit finding 12 (the hook accepts a fill below the hedge minimum). Don't treat unwind blocking as solved until that one is fixed.
+Came up with audit finding 12 (the hook accepts a fill below the hedge minimum).
 
-- **Problem:** finding 07's fix stops a purchase from restarting the cooldown, but a buyer who takes 0.001 NVDA after every sync still keeps the vault from unwinding. `unwindStep` now reverts with `HedgePending` instead of `Cooldown`.
-- **Cause:** every hook sale queues a buy-back, whatever its size, and [`unwindStep`](contracts/src/remote/Seiz3VaultRemote.sol#L402) waits until it is confirmed. The hook has no minimum: [`_fill`](contracts/src/remote/Seiz3HookRemote.sol#L234) only turns down a sale of zero.
-- **Checked:** in a Foundry test on the fixed vault on 2026-12-30, 150 purchases blocked every unwind for 15 minutes, three cooldowns in a row. They cost the buyer about $30, and the buyer keeps the stock.
-- **To do:** fix finding 12: give the hook a minimum sale, and send anything smaller to the curve. A buyer can still block the unwind after that, but has to buy real amounts of the vault's stock at the ask to do it.
-- **Until then:** if it happens, the owner can turn hook sales off (`fillsEnabled: false` in the hook's `setSettings`, with the other settings unchanged). Purchases then go to the curve and unwinds run again.
+- **Problem:** the hook now sells at least 12 USDC of stock (`MIN_FILL`, at the Core oracle price) and leaves the vault with none or at least that much. [`SwapCard`](packages/web/src/components/try/SwapCard.tsx#L41) doesn't know either rule, so for a small purchase "From the vault" and "You get about" are worked out at the vault's ask, though the curve fills it. The swap itself goes through.
+- **To do:** in `SwapCard`, count nothing from the vault when it would be worth less than `MIN_FILL`, and keep `MIN_FILL` back when the purchase would leave less. Hooks deployed before this fix don't have `MIN_FILL()`, so change it together with the redeploy.
+- **Also then:** the demo buyer accepts `BUYER_USDC` from 12 ([`env.ts`](packages/bots/src/env.ts#L49)). At the ask that buys a little less than 12 USDC of stock at the oracle price, so it would go to the curve. Raise the lower bound to 15. The default of 20 is fine.
 
 ## A last short under $10 keeps the vault paused
 
