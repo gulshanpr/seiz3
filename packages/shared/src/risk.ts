@@ -67,6 +67,7 @@ export const vaultStateSchema = z.object({
   pauseFlags: bigintSchema, // 1 hedge stuck, 2 margin low, 4 owner
   lastUnwindAt: bigintSchema,
   idleUsdc: bigintSchema,
+  queueOwed: bigintSchema,
   coreUsdc: bigintSchema,
   marginShortfall: bigintSchema,
   marginTarget: bigintSchema,

@@ -121,6 +121,7 @@ export const baseState: VaultState = {
   pauseFlags: 0n,
   lastUnwindAt: 0n,
   idleUsdc: USDC(100_000),
+  queueOwed: 0n,
   coreUsdc: USDC(434),
   marginShortfall: 0n,
   marginTarget: USDC(434),

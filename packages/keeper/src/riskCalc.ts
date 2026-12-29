@@ -115,6 +115,8 @@ export const PAUSE_OWNER = 4n;
 
 /** Seiz3VaultRemote.MIN_LIQUIDATION, USDC at the Core oracle: HyperCore rejects orders under $10. */
 export const MIN_LIQUIDATION = 12_000000n;
+/** How much more than it is owed now to leave the withdrawal queue: see `leftForQueue`. */
+const QUEUE_HEADROOM_BPS = 10n;
 /** One Core size unit of xyz:NVDA in NVDAx: 0.001 (szDecimals 3). */
 const CORE_SIZE_UNIT = 10n ** 15n;
 
@@ -201,7 +203,7 @@ export interface SeizeCaps {
   readonly margin: bigint;
   /** Morpho: the repaid shares can't exceed the borrower's debt shares. */
   readonly debt: bigint;
-  /** Vault callback: idle USDC must cover the repayment plus withdrawReserve. */
+  /** Vault callback: idle USDC must cover the repayment, withdrawReserve and what queued LPs are owed. */
   readonly cash: bigint;
 }
 
@@ -210,6 +212,7 @@ export type SizingState = Pick<
   | "market"
   | "risk"
   | "idleUsdc"
+  | "queueOwed"
   | "pendingHedge"
   | "inventory"
   | "confirmedShort"
@@ -262,6 +265,16 @@ export function carriedShort({
   return (coreUsdc * (stock + risk.maxLiquidation)) / marginTarget;
 }
 
+/**
+ * What to leave for the withdrawal queue. The share price rises with every second that gains vest, so the queue is owed
+ * a little more by the time a liquidation is mined than when the state was read, and one sized to the last unit would
+ * always revert. A gain takes a day to vest: under 0.07% of it a minute, and it is only a part of the share price.
+ */
+export function leftForQueue(queueOwed: bigint): bigint {
+  if (queueOwed <= 0n) return 0n;
+  return queueOwed + (queueOwed * QUEUE_HEADROOM_BPS) / BPS + 1n; // the vault rounds up, `convertToAssets` down
+}
+
 export function seizeCaps(borrower: BorrowerState, state: SizingState): SeizeCaps {
   const { price, lltv } = state.market;
   const { maxLiquidation, withdrawReserve } = state.risk;
@@ -281,7 +294,11 @@ export function seizeCaps(borrower: BorrowerState, state: SizingState): SeizeCap
     // borrowAssets is rounded up; Morpho's toAssetsDown is at most 1 lower.
     debt: seizableFor(borrower.borrowAssets - 1n, price, lltv),
     // the repayment goes shares-up then assets-up, which can add 2 units
-    cash: seizableFor(state.idleUsdc - withdrawReserve - 2n, price, lltv),
+    cash: seizableFor(
+      state.idleUsdc - withdrawReserve - leftForQueue(state.queueOwed) - 2n,
+      price,
+      lltv,
+    ),
   };
 }
 

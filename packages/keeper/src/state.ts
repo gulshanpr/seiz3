@@ -76,6 +76,7 @@ export async function readState(
     coreUsdc,
     marginShortfall,
     marginTarget,
+    queuedShares,
     riskAddress,
     usdcAddress,
     paramsRaw,
@@ -90,6 +91,7 @@ export async function readState(
     vault("coreUsdc"),
     vault("marginShortfall"),
     vault("marginTarget"),
+    vault("queuedShares"),
     vault("risk"),
     vault("usdc"),
     read({ address: cfg.morpho, abi: iMorphoAbi, functionName: "idToMarketParams", args: [marketId] }),
@@ -121,10 +123,16 @@ export async function readState(
     lltv: tupleBig(params, 4, "lltv"),
   };
 
-  const [riskRaw, marketOpen, idleUsdc, price, rateRaw] = await multiCall(publicClient, blockNumber, [
+  const [riskRaw, marketOpen, idleUsdc, queueOwed, price, rateRaw] = await multiCall(publicClient, blockNumber, [
     read({ address: risk, abi: riskParamsAbi, functionName: "get" }),
     read({ address: risk, abi: riskParamsAbi, functionName: "marketOpen" }),
     read({ address: usdc, abi: erc20Abi, functionName: "balanceOf", args: [cfg.vault] }),
+    read({
+      address: cfg.vault,
+      abi: seiz3VaultRemoteAbi,
+      functionName: "convertToAssets",
+      args: [asBigInt(requireResult(queuedShares, "vault.queuedShares"), "queuedShares")],
+    }),
     // Any Morpho IOracle; the demo markets use DemoOracle, whose ABI carries the same price().
     read({ address: oracle, abi: demoOracleAbi, functionName: "price" }),
     // Morpho passes the stored market to the IRM when it accrues, so the view gives the same rate
@@ -180,6 +188,7 @@ export async function readState(
     pauseFlags: asBigInt(requireResult(pauseFlags, "vault.pauseFlags"), "pauseFlags"),
     lastUnwindAt: asBigInt(requireResult(lastUnwindAt, "vault.lastUnwindAt"), "lastUnwindAt"),
     idleUsdc: asBigInt(requireResult(idleUsdc, "usdc.balanceOf(vault)"), "idleUsdc"),
+    queueOwed: asBigInt(requireResult(queueOwed, "vault.convertToAssets(queuedShares)"), "queueOwed"),
     coreUsdc: asBigInt(requireResult(coreUsdc, "vault.coreUsdc"), "coreUsdc"),
     marginShortfall: asBigInt(requireResult(marginShortfall, "vault.marginShortfall"), "marginShortfall"),
     marginTarget: asBigInt(requireResult(marginTarget, "vault.marginTarget"), "marginTarget"),
@@ -259,6 +268,7 @@ function vaultRead(
     | "coreUsdc"
     | "marginShortfall"
     | "marginTarget"
+    | "queuedShares"
     | "risk"
     | "usdc"
   >,
