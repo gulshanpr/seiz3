@@ -230,7 +230,8 @@ markets() {
     forge_script CreateMarkets.s.sol
 }
 
-# seed deep|thin <usdc>: liquidity around HyperCore's oracle (the pool is initialised there on first use)
+# seed deep|thin <usdc>: liquidity around HyperCore's oracle. The pool is initialised there on first use; one that
+# somebody else created or moved off it is moved back first, or refused when that costs more than 1% of the seed
 seed() {
   local kind=${1:?usage: seed deep|thin <usdc>} amount=${2:?usage: seed deep|thin <usdc>} thin
   case $kind in deep) thin=false ;; thin) thin=true ;; *) echo "seed deep|thin <usdc>" >&2; exit 1 ;; esac
