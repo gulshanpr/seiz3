@@ -2,6 +2,16 @@
 
 Follow-ups outside the contracts (keeper, relayer, API, bots, web) that came up while fixing the audit findings. Remove an entry once it is fixed.
 
+## A buyer who returns after every sync still blocks the unwind
+
+Came up with audit finding 07 (a very small hook purchase restarts the unwind cooldown). Unlike the other entries, the fix belongs in the contracts: it is audit finding 12 (the hook accepts a fill below the hedge minimum). Don't treat unwind blocking as solved until that one is fixed.
+
+- **Problem:** finding 07's fix stops a purchase from restarting the cooldown, but a buyer who takes 0.001 NVDA after every sync still keeps the vault from unwinding. `unwindStep` now reverts with `HedgePending` instead of `Cooldown`.
+- **Cause:** every hook sale queues a buy-back, whatever its size, and [`unwindStep`](contracts/src/remote/Seiz3VaultRemote.sol#L402) waits until it is confirmed. The hook has no minimum: [`_fill`](contracts/src/remote/Seiz3HookRemote.sol#L234) only turns down a sale of zero.
+- **Checked:** in a Foundry test on the fixed vault on 2026-12-30, 150 purchases blocked every unwind for 15 minutes, three cooldowns in a row. They cost the buyer about $30, and the buyer keeps the stock.
+- **To do:** fix finding 12: give the hook a minimum sale, and send anything smaller to the curve. A buyer can still block the unwind after that, but has to buy real amounts of the vault's stock at the ask to do it.
+- **Until then:** if it happens, the owner can turn hook sales off (`fillsEnabled: false` in the hook's `setSettings`, with the other settings unchanged). Purchases then go to the curve and unwinds run again.
+
 ## The keeper's breaker never recovers once it opens
 
 Came up with audit finding 02 (a hook purchase blocks the vault's next liquidation). It is a separate bug and not part of that fix.
