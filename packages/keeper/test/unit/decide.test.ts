@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { PAUSE_HEDGE, PAUSE_MARGIN, PAUSE_OWNER, decide, evaluate } from "../../src/riskCalc.js";
-import type { VaultState } from "../../src/types.js";
+import type { PendingHedge, VaultState } from "../../src/types.js";
 import {
   BORROWER_A,
   BORROWER_A_MAX_SEIZE,
@@ -45,7 +45,7 @@ describe("decide: pending hedge retry loop", () => {
     expect(decide(state, NOW)).toEqual({ kind: "syncHedge" });
   });
 
-  it("does nothing else while a hedge is pending but not syncable", () => {
+  it("does nothing else while a short is pending but not syncable", () => {
     const state = makeState({
       marginShortfall: USDC(100),
       inventory: NVDAX(10),
@@ -69,6 +69,55 @@ describe("decide: pending hedge retry loop", () => {
   it("keeps syncing under every kind of pause", () => {
     for (const pauseFlags of [PAUSE_HEDGE, PAUSE_MARGIN, PAUSE_OWNER]) {
       const state = makeState({ pauseFlags, pendingHedge: readyPending() });
+      expect(evaluate(state, NOW).reason).toBe("sync-ready");
+    }
+  });
+});
+
+describe("decide: a buy-back in flight", () => {
+  const borrowers = [liquidatableBorrower()];
+  const buyBack = (overrides: Partial<PendingHedge> = {}) =>
+    readyPending({ delta: 1n, ...overrides });
+
+  it("liquidates while the buy-back can't be synced yet", () => {
+    for (const pendingHedge of [buyBack({ sentBlock: 1000n }), buyBack({ sentAt: NOW - 4n })]) {
+      const state = makeState({ blockNumber: 1000n, borrowers, pendingHedge });
+
+      expect(evaluate(state, NOW)).toMatchObject({
+        action: { kind: "liquidate" },
+        reason: "liquidate-ready",
+      });
+    }
+  });
+
+  it("takes turns with a sync that is due, so neither can hold up the other", () => {
+    const reasonAt = (blockNumber: bigint) =>
+      evaluate(makeState({ blockNumber, borrowers, pendingHedge: buyBack() }), NOW).reason;
+
+    expect(reasonAt(1000n)).toBe("liquidate-ready");
+    expect(reasonAt(1001n)).toBe("sync-ready");
+    expect(reasonAt(1002n)).toBe("liquidate-ready");
+  });
+
+  it("only waits and syncs with nothing to liquidate", () => {
+    const inventory = NVDAX(10);
+
+    const waiting = makeState({ inventory, pendingHedge: buyBack({ sentAt: NOW - 4n }) });
+    expect(evaluate(waiting, NOW)).toEqual({ action: null, reason: "wait-order-delay" });
+    for (const blockNumber of [1000n, 1001n]) {
+      const due = makeState({ blockNumber, inventory, pendingHedge: buyBack() });
+      expect(evaluate(due, NOW).reason).toBe("sync-ready");
+    }
+  });
+
+  it("only syncs while the vault is paused", () => {
+    for (const pauseFlags of [PAUSE_HEDGE, PAUSE_MARGIN, PAUSE_OWNER]) {
+      const state = makeState({
+        blockNumber: 1000n, // the liquidation's turn
+        pauseFlags,
+        borrowers,
+        pendingHedge: buyBack(),
+      });
       expect(evaluate(state, NOW).reason).toBe("sync-ready");
     }
   });

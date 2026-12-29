@@ -6,6 +6,7 @@ import type { Action } from "../../src/types.js";
 import {
   BORROWER_A,
   MARKET_ID,
+  NOW,
   NVDAX,
   makeState,
   readyPending,
@@ -38,6 +39,17 @@ describe("executor: verifyEffect", () => {
     expect(result.detail).toContain("1 -> 2");
   });
 
+  it("accepts a sync when a buyer has already started the next buy-back", () => {
+    const buyBack = readyPending({ delta: 1n, sentBlock: 999n });
+    const before = makeState({ pendingHedge: buyBack });
+    const after = makeState({ pendingHedge: { ...buyBack, sentBlock: 1001n, sentAt: NOW + 2n } });
+
+    expect(verifyEffect(before, after, { kind: "syncHedge" })).toEqual({
+      ok: true,
+      detail: "pending cleared, then hedge 1 sent",
+    });
+  });
+
   it("rejects an unchanged pending hedge", () => {
     const state = makeState({ pendingHedge: readyPending() });
 
@@ -66,6 +78,16 @@ describe("executor: verifyEffect", () => {
     const after = makeState({ pendingHedge: readyPending() });
 
     expect(verifyEffect(before, after, liquidation).ok).toBe(false);
+  });
+
+  it("takes a liquidation next to a buy-back only with its own short in flight", () => {
+    const pendingHedge = readyPending({ delta: 1n });
+    const before = makeState({ inventory: NVDAX(1), pendingHedge });
+
+    const hedged = makeState({ inventory: NVDAX(10), pendingHedge: readyPending() });
+    expect(verifyEffect(before, hedged, liquidation).ok).toBe(true);
+    const unhedged = makeState({ inventory: NVDAX(10), pendingHedge });
+    expect(verifyEffect(before, unhedged, liquidation).ok).toBe(false);
   });
 
   it("accepts an unwind that reduces inventory", () => {

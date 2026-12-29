@@ -137,18 +137,22 @@ export function verifyEffect(before: VaultState, after: VaultState, action: Acti
       }
       const cleared = after.pendingHedge.delta === 0n;
       const retried = after.pendingHedge.tries > before.pendingHedge.tries;
+      // a buyer can take stock from the hook right behind the sync, which starts the next buy-back
+      const replaced = after.pendingHedge.sentBlock > before.pendingHedge.sentBlock;
       return {
-        ok: cleared || retried,
+        ok: cleared || retried || replaced,
         detail: cleared
           ? "pending cleared"
           : retried
             ? `tries ${before.pendingHedge.tries} -> ${after.pendingHedge.tries}`
-            : "pending unchanged",
+            : replaced
+              ? `pending cleared, then hedge ${after.pendingHedge.delta} sent`
+              : "pending unchanged",
       };
     }
     case "liquidate": {
       const tookInventory = after.inventory > before.inventory;
-      const sentHedge = after.pendingHedge.delta !== 0n;
+      const sentHedge = after.pendingHedge.delta < 0n; // its own short, not a buy-back that was already in flight
       return {
         ok: tookInventory && sentHedge,
         detail: `inventory ${before.inventory} -> ${after.inventory}, pending ${after.pendingHedge.delta}`,
