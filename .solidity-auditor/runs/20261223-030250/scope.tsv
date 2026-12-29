@@ -1,0 +1,16 @@
+name	seiz3
+mode	default
+files	./contracts/script/DeployRemote.s.sol ./contracts/script/CreateMarkets.s.sol ./contracts/script/SeedPool.s.sol ./contracts/script/RemoteActors.s.sol ./contracts/script/RemoteInfra.s.sol ./contracts/script/DeployHelpers.sol ./contracts/script/RemoteExtras.s.sol ./contracts/src/RiskParams.sol ./contracts/src/libs/UnwindLib.sol ./contracts/src/libs/HedgeLib.sol ./contracts/src/libs/Units.sol ./contracts/src/remote/HyperCoreGateway.sol ./contracts/src/remote/Seiz3VaultRemote.sol ./contracts/src/remote/Seiz3HookRemote.sol ./contracts/src/cre/IReceiver.sol ./contracts/src/cre/ReceiverTemplate.sol ./contracts/src/cre/IERC165.sol
+passes_planned	3
+mem_before	0
+pass_1_agents	12/12
+mem_after	22
+mem_sha	515033f
+pass_2_agents	12/12
+mem_after	40
+mem_sha	515033f
+mem_after	40
+mem_sha	515033f
+pass_3_agents	12/12
+mem_after	55
+mem_sha	515033f
