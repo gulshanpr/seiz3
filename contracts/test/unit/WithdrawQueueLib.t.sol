@@ -86,6 +86,18 @@ contract WithdrawQueueLibTest is Test {
         assertEq(_claim(bob, 40), 40);
     }
 
+    /// 300 reached both of alice's requests, but only 150 is left for the two together.
+    function test_claim_afterTheMoneyShrank_requestsShareWhatIsLeft() public {
+        _join(alice, 100);
+        _join(alice, 100);
+        _join(bob, 100);
+        assertEq(_claim(bob, 300), 100);
+
+        assertEq(_claim(alice, 150), 150);
+        assertEq(_claim(alice, 50), 50);
+        assertEq(waiting, 0);
+    }
+
     // ─── any order of joins and claims ────────────────────────────────────
 
     /// With money that only ever goes to the LPs who claim, everyone gets exactly what is left after those in front.
