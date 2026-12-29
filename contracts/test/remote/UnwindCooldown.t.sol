@@ -5,11 +5,14 @@ import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
+import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
 /// @notice Audit finding 7 (.solidity-auditor/runs/20261223-030250/full-report.md): a hook purchase of any size used to
 ///         restart the cooldown between unwinds, so a buyer of 0.001 NVDA every five minutes kept the vault from selling
 ///         for as long as it liked. Now only `unwindStep` starts it.
+///         Not covered here: a buy-back in flight still holds an unwind back until it is synced, whatever its size, so a
+///         buyer who returns after every sync can still block it. That is finding 12 (no minimum fill in the hook).
 /// @dev Each test starts after hours with 40 NVDA of hedged stock, no order in flight, and the pool just over the hook's
 ///      ask, where the bots keep it: the hook sells there and `unwindStep` may sell too.
 contract UnwindCooldownTest is RemoteBase {
@@ -62,7 +65,49 @@ contract UnwindCooldownTest is RemoteBase {
         assertEq(core.szi(hedge), 0, "the short is closed");
     }
 
+    // ─── the vault's own sells still wait for each other ──────────────────
+
+    function test_unwindStep_waitsOutItsOwnCooldown() public {
+        _assertWaitsForTheLastPush(300);
+        vm.prank(owner);
+        risk.setMarketOpen(true);
+        _wait(300);
+        _assertWaitsForTheLastPush(10);
+    }
+
+    /// @dev Any purchase at any time after a push. The cooldown ends when it would have ended without it, to the second.
+    function testFuzz_purchase_leavesTheCooldownAlone(uint256 size, uint256 delay) public {
+        size = bound(size, 1, CHUNK / DUST) * DUST;
+        _unwind();
+        uint64 pushedAt = vault.lastUnwindAt();
+        _settle();
+        _wait(bound(delay, 1, 280)); // leaves a few seconds to settle the purchase before the cooldown ends
+        _buy(size);
+        assertEq(vault.inventory(), SEIZE - CHUNK - size, "filled by the vault, cooldown or not");
+        assertEq(vault.lastUnwindAt(), pushedAt);
+        _settle();
+
+        _wait(pushedAt + cooldown - 1 - vm.getBlockTimestamp());
+        vm.expectRevert(ISeiz3Vault.Cooldown.selector);
+        vault.unwindStep();
+        _wait(1);
+        _unwind();
+        assertEq(vault.lastUnwindAt(), pushedAt + cooldown);
+    }
+
     // ─── helpers ──────────────────────────────────────────────────────────
+
+    function _assertWaitsForTheLastPush(uint256 secs) internal {
+        assertEq(risk.cooldown(), secs);
+        _unwind();
+        _settle();
+        _wait(vault.lastUnwindAt() + secs - 1 - vm.getBlockTimestamp());
+        vm.expectRevert(ISeiz3Vault.Cooldown.selector);
+        vault.unwindStep();
+        _wait(1);
+        _unwind();
+        _settle();
+    }
 
     function _unwind() internal {
         vm.prank(keeper);
