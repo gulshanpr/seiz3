@@ -109,11 +109,30 @@ Came up with audit finding 15 too. The live vault was activated with the old cod
 - **Checked:** the whole command on a local stack with the real relayer, and reading a balance from HyperCore's testnet. Not the two together.
 - **To do with the redeploy:** fund the hedge account, start the relayer, run `activate`, and check that the "operator margin" it prints is all that the hedge account holds. Do this before LPs deposit.
 
+## The new vault needs the new keeper and risk engine first
+
+Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wait for). The code is done; this is about the order of the redeploy.
+
+- **Problem:** the new vault refuses a liquidation that would spend what the withdrawal queue is owed. The keeper that runs today doesn't know about the queue: it tries that liquidation again and again, and never sells the stock that would pay the queue.
+- **The two go together:** the keeper now sends `queueOwed` to the risk engine, which refuses a request without it. With a new risk engine and an old keeper, the keeper does nothing at all, not even `syncHedge`.
+- **Checked:** on a local stack on 2026-12-30, the old keeper on the new vault had 86 liquidations refused in 90 seconds, and the queued LP wasn't paid. With the new keeper the LP was paid after 16 seconds.
+- **To do with the redeploy:** update both before the new vault goes live, or together with it. They work with the old vault too. `pnpm base:up` rebuilds the image they share. On the VPS, add `--build` to the command in [`docker-compose.vps.yml`](docker-compose.vps.yml#L3), or the old image keeps running.
+
+## An LP who queues and never claims costs the others part of their gains
+
+Came up with audit finding 16 too. This one belongs in the contracts, with a small change in the keeper and the web app. No deposits at risk.
+
+- **Problem:** what a queued LP is owed is set aside until it claims, and its shares keep earning meanwhile. If it never claims, its USDC buys no stock, but it still takes its part of every gain.
+- **Cause:** only the LP itself can call [`claimQueued`](contracts/src/remote/Seiz3VaultRemote.sol#L276).
+- **Checked:** in Foundry tests on 2026-12-30, with half of the shares queued and enough USDC to pay them. The other LPs earned 539 USDC from two liquidations, and 1,079 from the same two when the queued LP claimed first. It isn't worth doing on purpose: the LP earned 539 too, and 1,618 if it hadn't queued at all, because the vault could then take six. Nobody can join the queue while the vault has USDC to spare.
+- **To do:** let anyone claim for an LP, `claimQueued(address lp)`, which still pays only that LP, and have the keeper call it once there is USDC for the queue. The web app's [claim button](packages/web/src/components/try/VaultCard.tsx#L62) then passes the wallet's address. It takes 53 bytes of the vault (see the next entry).
+- **Decide first:** a stranger could then choose when a queued LP is paid. Paid early, the LP leaves its part of the gains that haven't vested yet to the others.
+
 ## The vault is close to the contract size limit
 
 Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything yet: the fixes for 14 to 17 fit together.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 129 left with the fixes up to 15. Measured on 2026-12-30 with the open branches merged on top: 124 left with 16 and 81 with 17. Findings 18, 19 and 20 don't change the vault. 22, 27 and 28 still might.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 124 left with the fixes up to 16. Measured on 2026-12-30 with 17 merged on top: 81 left. Findings 18, 19 and 20 don't change the vault. 22, 27 and 28 still might.
 - **To do when a fix doesn't fit:** remove the five functions that only revert with [`NoBridge`](contracts/src/remote/Seiz3VaultRemote.sol#L134) (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`), three of them also from [`ISeiz3Vault`](contracts/src/interfaces/ISeiz3Vault.sol). Only `test_marginMoves_haveNoBridge` calls them. That leaves 311 bytes instead of 81.
 - **If that isn't enough:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
