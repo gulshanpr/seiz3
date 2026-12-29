@@ -116,7 +116,19 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 - **Problem:** the new vault refuses a liquidation that would spend what the withdrawal queue is owed. The keeper that runs today doesn't know about the queue: it tries that liquidation again and again, and stops selling the stock that would pay the queue.
 - **The two go together:** the keeper now sends `queueOwed` to the risk engine, which refuses a request without it. With a new risk engine and an old keeper, the keeper does nothing at all, not even `syncHedge`.
 - **Checked:** on a local stack on 2026-12-30, the old keeper on the new vault sold stock once, then had 86 liquidations refused in 90 seconds, and the queued LP wasn't paid. With the new keeper the LP was paid after 16 seconds.
+- **Finding 17 needs the new keeper too:** after a margin top-up, only the keeper's next sync sends a short that HyperCore closed. The old keeper never sends that sync. On a local stack on 2026-12-30 it left the stock without a short and deposits open until the run ended. With the new keeper the short was sent within 5 seconds. If it happens, anyone can call `syncHedge()` on the vault.
 - **To do with the redeploy:** update both before the new vault goes live, or together with it. They work with the old vault too. `pnpm base:up` rebuilds the image they share. On the VPS, add `--build` to the command in [`docker-compose.vps.yml`](docker-compose.vps.yml#L3), or the old image keeps running.
+
+## Stock without a short can't be sold until finding 28 is fixed
+
+Came up with audit finding 17 (`syncHedge` clears the margin pause by itself). It belongs in the contracts: the open findings 28 and 22. What is below is what they have to keep of 17's fix.
+
+- **Problem:** when HyperCore closes the short for lack of margin and the account can't carry a new one, the vault now stays paused with nothing in flight. Selling the stock would be the way out, but `unwindStep` and the hook refuse it. The only way out today is more margin.
+- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L692) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L182) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
+- **For 28:** make both checks one-sided, `if (gap > int64(room)) revert HedgeDrift();` in the vault and the same in the hook. Five tests expect the old rule and have to change: `test_unwind_neverSellsStockTheShortDoesNotCover`, two in `UnwindDrift.t.sol` and two in `HookFillDrift.t.sol`.
+- **For 22:** the report's diff takes the shortfall from the short alone. For stock without a short that is 0, and the keeper [syncs a paused vault with no shortfall](packages/keeper/src/riskCalc.ts#L450), so it would send a useless sync on every tick until its breaker opens. Take the larger of the short and the stock in [`marginShortfall`](contracts/src/remote/Seiz3VaultRemote.sol#L504).
+- **Checked:** in a Foundry test on 2026-12-30 with both changes on top of 17, `unwindStep` sold all 40 NVDA in 20 steps without an order to HyperCore, and the vault opened again. With the report's diff for 22 the shortfall was 0 instead of 10,177 USDC. Both changes together leave 55 bytes of the vault.
+- **Until then:** top up with `scripts/base-stack.sh <net> margin <usdc>`. The bots' low-margin alert says how much is missing. Send at least that: with less, the vault may still send the short, but it stays paused.
 
 ## An LP who queues and never claims costs the others part of their gains
 
@@ -130,9 +142,9 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 
 ## The vault is close to the contract size limit
 
-Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything yet: the fixes for 14 to 17 fit together.
+Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything yet: the fixes up to 17 fit, and so do 22 and 28.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 124 left with the fixes up to 16. Measured on 2026-12-30 with 17 merged on top: 81 left. Findings 18, 19 and 20 don't change the vault. 22, 27 and 28 still might.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 81 left with the fixes up to 17. Measured on 2026-12-30 with a trial of 28 and 22 on top: 55 left. Findings 18, 19 and 20 don't change the vault. 27 still might.
 - **To do when a fix doesn't fit:** remove the five functions that only revert with [`NoBridge`](contracts/src/remote/Seiz3VaultRemote.sol#L134) (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`), three of them also from [`ISeiz3Vault`](contracts/src/interfaces/ISeiz3Vault.sol). Only `test_marginMoves_haveNoBridge` calls them. That leaves 311 bytes instead of 81.
 - **If that isn't enough:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
