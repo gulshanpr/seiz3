@@ -251,9 +251,7 @@ contract Seiz3VaultRemote is
 
     /// @notice USDC available to instant withdrawals right now. Queued LPs are paid first.
     function instantLiquidity() public view returns (uint256) {
-        uint256 free = _freeIdle();
-        uint256 owed = queuedShares == 0 ? 0 : _convertToAssets(queuedShares, Math.Rounding.Ceil);
-        return free > owed ? free - owed : 0;
+        return Math.saturatingSub(_freeIdle(), _owedToQueue());
     }
 
     /// @notice Redeem now if idle USDC covers it; otherwise lock the shares in the queue. Queued shares stay in
@@ -317,13 +315,14 @@ contract Seiz3VaultRemote is
         (bytes32 id, uint256 seized, uint64 corePx) = abi.decode(data, (bytes32, uint256, uint64));
         RiskParams.Params memory r = risk.get();
 
-        inventory += seized;
-
         // Morpho's bonus comes from LLTV; this floor only guards against a mispriced market.
         uint256 seizedValue = Units.value(seized, _corePxUsdc(corePx));
         if (repaidAssets * BPS > seizedValue * (BPS - r.minDiscountBps)) revert DiscountTooLow();
-        if (usdc.balanceOf(address(this)) < repaidAssets + r.withdrawReserve) revert ExceedsIdle();
+        // LPs who asked for their USDC before this come first. Priced before the stock is booked: until Morpho takes the
+        // USDC for it, both would count, and the queue would seem to be owed more than it is.
+        if (usdc.balanceOf(address(this)) < repaidAssets + r.withdrawReserve + _owedToQueue()) revert ExceedsIdle();
 
+        inventory += seized;
         _bookTrade(seizedValue, repaidAssets);
 
         hedgeId = id;
@@ -770,6 +769,12 @@ contract Seiz3VaultRemote is
         bool exposed = inventory != 0 || pendingHedge.delta != 0;
         uint256 reserve = exposed ? risk.get().withdrawReserve : 0;
         return idle > reserve ? idle - reserve : 0;
+    }
+
+    /// @dev What the shares in the withdrawal queue are worth now. That USDC pays LPs, not for stock.
+    function _owedToQueue() internal view returns (uint256) {
+        uint256 shares = queuedShares;
+        return shares == 0 ? 0 : _convertToAssets(shares, Math.Rounding.Ceil);
     }
 
     function _corePxUsdc(uint64 corePx) internal view returns (uint256) {

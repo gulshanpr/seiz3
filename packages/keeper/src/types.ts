@@ -68,6 +68,8 @@ export interface VaultState {
   readonly lastUnwindAt: bigint;
   /** usdc.balanceOf(vault) */
   readonly idleUsdc: bigint;
+  /** What the shares in the withdrawal queue are worth, USDC: the vault spends none of it on liquidations */
+  readonly queueOwed: bigint;
   /** vault.coreUsdc(): xyz account value (incl. the short's uPnL) + Core spot USDC */
   readonly coreUsdc: bigint;
   /** vault.marginShortfall(): USDC missing to hold the target short with buffer */
@@ -213,6 +215,7 @@ export interface RiskRequest {
     readonly pauseFlags: bigint;
     readonly lastUnwindAt: bigint;
     readonly idleUsdc: bigint;
+    readonly queueOwed: bigint;
     readonly coreUsdc: bigint;
     readonly marginShortfall: bigint;
     readonly marginTarget: bigint;
