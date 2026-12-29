@@ -34,7 +34,7 @@ async function vaultAlerts(): Promise<void> {
     await alert("vault-idle", `vault idle USDC ${usd(idle)}: liquidations stop once it can't cover a repayment (deposit USDC into the vault)`);
   }
   if (shortfall > 0n) {
-    await alert("vault-margin", `hedge account short on HyperCore margin by ${usd(shortfall)} (Core value ${usd(coreUsdc)}): send it USDC on HyperCore, then to-xyz`);
+    await alert("vault-margin", `hedge account short on HyperCore margin by ${usd(shortfall)} (Core value ${usd(coreUsdc)}): top it up with base-stack.sh margin <usdc>, then to-xyz`);
   } else if (coreUsdc < usd6(env.ALERT_CORE_USDC)) {
     await alert("vault-core", `hedge account HyperCore USDC ${usd(coreUsdc)}: new shorts need margin`);
   }

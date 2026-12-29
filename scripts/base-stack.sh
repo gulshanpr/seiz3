@@ -34,6 +34,9 @@
 #   scripts/base-stack.sh sepolia to-xyz 120   # its spot USDC → the xyz DEX (the short's margin)
 #   scripts/base-stack.sh sepolia relayer      # own terminal: BACKEND=hyperliquid
 #   scripts/base-stack.sh sepolia activate
+#   scripts/base-stack.sh sepolia margin 50    # later top-ups (or -50): move USDC on HyperCore only while this runs, or
+#                                              # the share price counts it as the LPs'
+#   scripts/base-stack.sh sepolia pay-gain     # pay the LPs what the hedge earned on HyperCore (best once flat)
 #   scripts/base-stack.sh sepolia keeper       # own terminal (+ risk-engine:stub)
 #   scripts/base-stack.sh sepolia bots         # own terminal: oracle follower, pool rebalancer, HyperCore market maker
 #   scripts/base-stack.sh sepolia crash        # market C 1.4% under HyperCore's oracle → liquidate → relayer shorts
@@ -153,7 +156,7 @@ call() {
   cast call "$@" --rpc-url "$RPC" | head -1 | awk '{print $1}'
 }
 
-usd() { cast format-units "$1" 6; }
+usd() { cast format-units -- "$1" 6; }
 
 lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
 
@@ -308,6 +311,46 @@ activate() {
   send "$vault" "activateCore(uint256)" 0
   echo "vault counts the hedge account: coreUsdc $(usd "$(call "$vault" "coreUsdc()(uint256)")") USDC," \
     "totalAssets $(usd "$(call "$vault" "totalAssets()(uint256)")")"
+}
+
+# margin <usdc>: the operator adds margin on HyperCore, or takes some out (margin -50). The vault is paused and its share
+# price held until the gateway shows the move, which is then booked as the operator's. Send it in one transfer: half the
+# amount counts as shown, since fees and an open short's PnL blur it. Stopped halfway, run it again to finish.
+margin() {
+  local amount=${1:?usage: margin <usdc>, negative to take margin out} vault core held need
+  vault=$(json "$DEP_JSON" vault)
+  core=$(sim && json "$INFRA_JSON" core || echo "")
+  need=$((amount * 1000000 / 2))
+  [[ $need != 0 ]] || { echo "margin <usdc>, negative to take margin out" >&2; exit 1; }
+  if (($(call "$vault" "pauseFlags()(uint8)") & 8)); then
+    echo "a margin move is already under way: waiting for it"
+  else
+    send "$vault" "startMarginMove()"
+    if sim; then
+      send "$core" "forceDexBalance(address,uint64)" "$HEDGE" \
+        $(($(call "$core" "dexBalance(address,uint32)(uint64)" "$HEDGE" "$PERP_DEX_INDEX") + amount * 1000000))
+    fi
+  fi
+  held=$(call "$vault" "heldCoreUsdc()(uint256)")
+  sim || echo "vault paused, share price held: now move $amount USDC on HyperCore ($HEDGE)"
+  until core=$(call "$vault" "coreUsdc()(uint256)" 2>/dev/null) && [[ -n $core ]] &&
+    ((need > 0 ? core - held >= need : core - held <= need)); do
+    sleep 2
+  done
+  send "$vault" "unpause()"
+  echo "booked $(usd $((core - held))) USDC: operator margin $(usd "$(call "$vault" "coreMargin()(uint256)")") USDC," \
+    "totalAssets $(usd "$(call "$vault" "totalAssets()(uint256)")")"
+}
+
+# pay-gain: the hedge's earnings are the LPs' but sit on HyperCore: pay them here, and keep as much there in return
+pay_gain() {
+  local vault gain
+  vault=$(json "$DEP_JSON" vault)
+  gain=$(call "$vault" "hedgeGain()(uint256)")
+  [[ $gain != 0 ]] || { echo "the hedge has earned nothing the vault still waits for"; return 0; }
+  send "$(json "$DEP_JSON" usdc)" "approve(address,uint256)" "$vault" "$gain"
+  send "$vault" "payHedgeGain(uint256)" "$gain"
+  echo "paid the vault up to $(usd "$gain") USDC; still owed $(usd "$(call "$vault" "hedgeGain()(uint256)")")"
 }
 
 keeper() {
@@ -620,7 +663,7 @@ hook_fill() {
 }
 
 status() {
-  local vault gateway usdc snap now
+  local vault gateway usdc snap now own gain
   vault=$(json "$DEP_JSON" vault)
   gateway=$(json "$DEP_JSON" hyperCoreGateway)
   usdc=$(json "$DEP_JSON" usdc)
@@ -634,6 +677,10 @@ status() {
   echo "vault        idle=$(usd "$(call "$usdc" "balanceOf(address)(uint256)" "$vault")") USDC  inventory=$(cast format-units \
     "$(call "$vault" "inventory()(uint256)")" 18)  confirmedShort=$(call "$vault" "confirmedShort()(int64)")" \
     " pending=$(cast call "$vault" "pendingHedge()(int64,uint64,uint64,uint8)" --rpc-url "$RPC" | head -1)  paused=$(call "$vault" "paused()(bool)")"
+  # a vault deployed before `coreMargin` has neither
+  if own=$(call "$vault" "coreMargin()(uint256)" 2>/dev/null) && gain=$(call "$vault" "hedgeGain()(uint256)" 2>/dev/null); then
+    echo "HyperCore    operator margin=$(usd "$own") USDC  hedge gain owed to the LPs=$(usd "$gain") USDC (pay-gain)"
+  fi
   echo "prices       market C=\$$(cast format-units "$(call "$(json "$DEP_JSON" markets.C_seiz3.oracle)" "price()(uint256)")" 24)" \
     " market open=$(call "$(json "$DEP_JSON" riskParams)" "marketOpen()(bool)")"
 }
@@ -821,6 +868,8 @@ case $CMD in
   extras) extras ;;
   relayer) relayer ;;
   activate) activate ;;
+  margin) margin "${1:-}" ;;
+  pay-gain) pay_gain ;;
   keeper) keeper ;;
   bots) bots ;;
   api) api ;;
@@ -847,7 +896,7 @@ case $CMD in
   round) round ;;
   *)
     echo "usage: scripts/base-stack.sh local|sepolia up | infra | deploy | markets | seed deep|thin <usdc> | actors |" \
-      "relayer | activate | keeper | bots | price <usd> | monday [usd] | crash | release | borrow <nvdax> |" \
+      "relayer | activate | margin <usdc> | pay-gain | keeper | bots | price <usd> | monday [usd] | crash | release | borrow <nvdax> |" \
       "hook-fill <usdc> [push] | status | hedge-status | to-xyz <usdc> | from-xyz <usdc> | cre [--broadcast] |" \
       "cre-loop | cre-off | cre-on [age] | cre-forwarder [off] | round" >&2
     exit 1
