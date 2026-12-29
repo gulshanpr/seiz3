@@ -30,6 +30,7 @@ import {DeployHelpers} from "./DeployHelpers.sol";
 ///         CRE is off unless asked for: RiskParams and the gateway trust no forwarder (`DeployHelpers.creForwarder`).
 ///         CRE_PRODUCTION=true trusts Chainlink's forwarder on Base Sepolia, CRE_FORWARDER=0x… any other, and
 ///         CRE_SIMULATION=true the simulation forwarder, which lets anyone post reports: for a local fork only.
+///         Whichever it is, RiskParams' market feed stays off until the owner turns it on (`base-stack.sh <net> cre-on`).
 ///
 ///   NETWORK=base-sepolia RELAYER_ADDRESS=0x… HEDGE_ACCOUNT=0x… forge script script/DeployRemote.s.sol \
 ///     --rpc-url base_sepolia --broadcast --slow
