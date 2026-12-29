@@ -119,10 +119,9 @@ contract SmallLiquidationTest is RemoteBase {
 
     /// @dev HyperCore may still show no short at all, so the ones on their way need margin next to the new one.
     function test_liquidate_needsMarginForTheShortsInFlight() public {
-        RiskParams.Params memory r = risk.get();
-        uint256 marginFor60 =
-            Units.value(60e18, CRASH_PX) * (10_000 + r.marginBufferBps) / (uint256(r.leverage) * 10_000);
-        core.forceDexBalance(hedge, uint64(marginFor60));
+        _setCap(Units.value(60e18, CRASH_PX));
+        core.forceDexBalance(hedge, uint64(vault.marginTarget()));
+        _setCap(Units.value(80e18, CRASH_PX)); // only the margin is in the way
         _post(gateway.executedNonce());
         _liquidate(20e18);
 
@@ -144,6 +143,7 @@ contract SmallLiquidationTest is RemoteBase {
         address whale = makeAddr("whale");
         _setPrice(START_PX); // healthy while it borrows
         _openBorrower(whale, 1000e18, 7600);
+        core.forceDexBalance(hedge, uint64(vault.marginTarget())); // enough for the whole cap
         _setPrice(CRASH_PX);
         usdc.mint(address(vault), 100_000e6);
 
