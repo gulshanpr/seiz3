@@ -7,6 +7,9 @@ import {PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
+import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
+import {LiquidityAmounts} from "@uniswap/v4-periphery/src/libraries/LiquidityAmounts.sol";
+import {Vm, VmSafe} from "forge-std/Vm.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
 import {RiskParams} from "../../src/RiskParams.sol";
@@ -37,6 +40,16 @@ abstract contract SeedPoolPriceBase is RemoteBase {
     address internal attacker = makeAddr("attacker");
     SeedPool internal script;
     PoolKey internal pool; // the one this case seeds
+
+    struct Position {
+        PoolSeeder seeder;
+        int24 lower;
+        int24 upper;
+        int256 liquidity;
+        uint256 cost; // what went in, with NVDAx counted at the oracle price
+    }
+
+    Position internal left; // the attacker's own liquidity
 
     function setUp() public virtual override {
         _chain();
@@ -148,10 +161,52 @@ abstract contract SeedPoolPriceBase is RemoteBase {
         return UnwindLib.usdcPerNvdaxAt(_sqrtPrice(), nvdax0);
     }
 
+    /// @dev The most a stranger may gain from the seed: half a percent, the pool being off by the vault's 1.5% band.
+    function _dust() internal pure returns (int256) {
+        return int256(_seedUsdc() / 200);
+    }
+
     function _assertSeededAtTheOracle() internal {
         assertApproxEqRel(_price(), START_PX, 1e12, "seeded at the oracle");
         assertGt(pm.getLiquidity(pool.toId()), 0);
         assertEq(_arbitrage(), 0, "nothing to take");
+    }
+
+    /// @dev Liquidity of the attacker's own around the pool's current price, worth `usdcAmount` a side.
+    function _leaveInTheWay(uint256 usdcAmount) internal {
+        uint160 sqrtP = _sqrtPrice();
+        uint256 nvdaxAmount = usdcAmount * 1e18 / _price();
+        int24 tick = TickMath.getTickAtSqrtPrice(sqrtP) / pool.tickSpacing * pool.tickSpacing;
+        left.lower = tick - 10 * pool.tickSpacing;
+        left.upper = tick + 10 * pool.tickSpacing;
+        (uint256 a0, uint256 a1) = nvdax0 ? (nvdaxAmount, usdcAmount) : (usdcAmount, nvdaxAmount);
+        uint160 sqrtLower = TickMath.getSqrtPriceAtTick(left.lower);
+        uint160 sqrtUpper = TickMath.getSqrtPriceAtTick(left.upper);
+        left.liquidity = int256(uint256(LiquidityAmounts.getLiquidityForAmounts(sqrtP, sqrtLower, sqrtUpper, a0, a1)));
+        left.seeder = new PoolSeeder(attacker, pm);
+
+        usdc.mint(attacker, usdcAmount);
+        _mintNvdax(attacker, nvdaxAmount);
+        uint256 held = _wealth(attacker);
+        vm.startPrank(attacker);
+        usdc.approve(address(left.seeder), type(uint256).max);
+        nvdax.approve(address(left.seeder), type(uint256).max);
+        left.seeder.modifyLiquidity(pool, left.lower, left.upper, left.liquidity, 0);
+        vm.stopPrank();
+        left.cost = held - _wealth(attacker);
+    }
+
+    /// @dev Remove it again. Returns what it brings back.
+    function _takeBack() internal returns (uint256) {
+        uint256 held = _wealth(attacker);
+        vm.prank(attacker);
+        left.seeder.modifyLiquidity(pool, left.lower, left.upper, -left.liquidity, 0);
+        return _wealth(attacker) - held;
+    }
+
+    /// @dev What `who` holds, with NVDAx counted at the oracle price.
+    function _wealth(address who) internal view returns (uint256) {
+        return usdc.balanceOf(who) + Units.value(nvdax.balanceOf(who), START_PX);
     }
 
     // ─── the attack, refused ──────────────────────────────────────────────
@@ -185,6 +240,152 @@ abstract contract SeedPoolPriceBase is RemoteBase {
         _createPoolAt(START_PX * (10_000 + _config().rangeBps) / 10_000);
         script.seed(_config());
         _assertSeededAtTheOracle();
+    }
+
+    /// @dev Any first price at all, down to the ends of the pool's range.
+    function testFuzz_noFirstPriceIsWorthSetting(uint160 sqrtPriceX96) public {
+        sqrtPriceX96 = uint160(bound(sqrtPriceX96, TickMath.MIN_SQRT_PRICE, TickMath.MAX_SQRT_PRICE - 1));
+        vm.prank(attacker);
+        pm.initialize(pool, sqrtPriceX96);
+        script.seed(_config());
+        assertLe(Units.diffBps(_price(), START_PX), DeployHelpers.defaultRisk().oracleBandBps);
+        assertLe(_arbitrage(), _dust());
+    }
+
+    /// @dev The same where it pays best: just around the band the script leaves alone.
+    function testFuzz_noPriceNearTheOracleIsWorthSetting(uint256 price) public {
+        _createPoolAt(bound(price, START_PX * 95 / 100, START_PX * 105 / 100));
+        script.seed(_config());
+        assertLe(_arbitrage(), _dust());
+    }
+
+    // ─── a way out that costs next to nothing ─────────────────────────────
+
+    /// @dev Dust in the way doesn't block the seed, and whoever left it pays for it.
+    function test_dustInTheWayIsBoughtOut() public {
+        uint256[2] memory prices = [START_PX * 2, START_PX / 2];
+        uint256 snapshot = vm.snapshotState();
+        for (uint256 i; i < prices.length; ++i) {
+            _createPoolAt(prices[i]);
+            _leaveInTheWay(_seedUsdc() / 200);
+            script.seed(_config());
+            _assertSeededAtTheOracle();
+            assertLt(_takeBack(), left.cost, "it traded at worse prices than the oracle's");
+            vm.revertToState(snapshot);
+        }
+    }
+
+    /// @dev With real liquidity in the way the script stops, names both prices, and has spent nothing.
+    function test_aPoolThatCostsTooMuchToMoveIsRefused() public {
+        _createPoolAt(START_PX * 2);
+        _leaveInTheWay(_seedUsdc());
+        uint256 poolPrice = _price();
+        uint256 before = _wealth(owner);
+        SeedPool.Config memory c = _config();
+        vm.expectRevert(abi.encodeWithSelector(SeedPool.PoolOffOracle.selector, poolPrice, START_PX));
+        script.seed(c);
+        assertEq(_wealth(owner), before);
+        assertEq(_price(), poolPrice);
+    }
+
+    // ─── between the script's checks and its transactions ─────────────────
+
+    /// @dev `forge script` runs the script first and sends what it recorded afterwards, one transaction at a time. A
+    ///      stranger who sets any price between two of them gets the seed refused, or gains next to nothing.
+    function testFuzz_strangerMovesThePriceBetweenTwoTransactions(uint256 at, uint256 price, uint256 first) public {
+        first = bound(first, 0, 2);
+        if (first == 1) _createPoolAt(10 * START_PX); // the script has a pool to move back
+        if (first == 2) _createPoolAt(START_PX / 10);
+        Transaction[] memory txs = _simulate();
+        at = bound(at, 0, txs.length - 1);
+        price = bound(price, START_PX / 10, START_PX * 10);
+        for (uint256 i; i < txs.length; ++i) {
+            if (i == at) _setPriceForFree(price);
+            vm.prank(owner);
+            (bool ok,) = txs[i].to.call(txs[i].data);
+            if (!ok) break; // `--slow` stops at the first one that fails
+        }
+        assertLe(_arbitrage(), _dust());
+    }
+
+    /// @dev The same where it could pay: a price the script leaves alone, then a nudge just before the liquidity.
+    function testFuzz_strangerNudgesThePriceBeforeTheLiquidity(uint256 first, uint256 price) public {
+        _createPoolAt(bound(first, START_PX * 985 / 1000, START_PX * 1015 / 1000));
+        Transaction[] memory txs = _simulate();
+        for (uint256 i; i < txs.length; ++i) {
+            if (i == txs.length - 1) _setPriceForFree(bound(price, START_PX * 97 / 100, START_PX * 103 / 100));
+            vm.prank(owner);
+            (bool ok,) = txs[i].to.call(txs[i].data);
+            if (!ok) break;
+        }
+        assertLe(_arbitrage(), _dust());
+    }
+
+    /// @dev Left alone, the recorded transactions do what the script did.
+    function test_theRecordedTransactionsSeedThePool() public {
+        _createPoolAt(10 * START_PX);
+        Transaction[] memory txs = _simulate();
+        for (uint256 i; i < txs.length; ++i) {
+            vm.prank(owner);
+            (bool ok,) = txs[i].to.call(txs[i].data);
+            assertTrue(ok);
+        }
+        _assertSeededAtTheOracle();
+    }
+
+    struct Transaction {
+        address to;
+        bytes data;
+    }
+
+    /// @dev Run the script, keep the calls it broadcasts, and undo it.
+    function _simulate() internal returns (Transaction[] memory txs) {
+        uint256 snapshot = vm.snapshotState();
+        vm.startStateDiffRecording();
+        script.seed(_config());
+        Vm.AccountAccess[] memory calls = vm.stopAndReturnStateDiff();
+        vm.revertToState(snapshot);
+
+        uint256 n;
+        for (uint256 i; i < calls.length; ++i) {
+            if (_isBroadcast(calls[i])) n++;
+        }
+        txs = new Transaction[](n);
+        n = 0;
+        for (uint256 i; i < calls.length; ++i) {
+            if (_isBroadcast(calls[i])) txs[n++] = Transaction(calls[i].account, calls[i].data);
+        }
+    }
+
+    function _isBroadcast(Vm.AccountAccess memory a) internal view returns (bool) {
+        return a.kind == VmSafe.AccountAccessKind.Call && a.accessor == owner;
+    }
+
+    /// @dev Create the pool at `price`, or swap an empty one there.
+    function _setPriceForFree(uint256 price) internal {
+        if (_sqrtPrice() == 0) _createPoolAt(price);
+        else assertEq(_tradeTo(price), 0, "free");
+    }
+
+    // ─── what the script did before, it still does ────────────────────────
+
+    function test_aNewPoolIsCreatedAtTheOracle() public {
+        uint256 before = usdc.balanceOf(owner);
+        script.seed(_config());
+        _assertSeededAtTheOracle();
+        assertApproxEqRel(before - usdc.balanceOf(owner), _seedUsdc(), 0.05e18, "all of it goes in");
+    }
+
+    /// @dev Topping up a pool that trades inside the vault's band doesn't move it.
+    function testFuzz_aPoolInsideTheBandKeepsItsPrice(uint256 price) public {
+        script.seed(_config());
+        price = bound(price, START_PX * 9860 / 10_000, START_PX * 10_140 / 10_000);
+        _tradeTo(price);
+        uint160 sqrtPriceX96 = _sqrtPrice();
+        uint128 liquidity = pm.getLiquidity(pool.toId());
+        script.seed(_config());
+        assertEq(_sqrtPrice(), sqrtPriceX96);
+        assertGt(pm.getLiquidity(pool.toId()), liquidity);
     }
 }
 
