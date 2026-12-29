@@ -163,20 +163,34 @@ contract WithdrawQueueOrderTest is RemoteBase {
         assertEq(vault.queued(lp), 0);
     }
 
-    /// A claim stops after a hundred requests. If those are worth nothing together it has nothing to pay and reverts, so
-    /// the next one starts at the same hundred: what the LP queued behind them is locked.
-    function test_requestsWorthNothing_lockTheOneBehindThem() public {
+    /// A claim that finished only requests worth nothing would have nothing to pay and revert, so the next one would
+    /// start at the same hundred, and what the LP queued behind them would be locked. They don't get into the queue.
+    function test_requestWorthNothing_isRefused() public {
         _requestAll(lp);
+        uint256 least = vault.previewWithdraw(1); // the fewest shares worth a millionth of a USDC
+        uint256[3] memory worthless = [uint256(0), 1, least - 1];
+        for (uint256 i; i < worthless.length; ++i) {
+            vm.prank(late);
+            vm.expectRevert(ISeiz3Vault.ZeroAmount.selector);
+            vault.requestWithdraw(worthless[i]);
+        }
+
+        _request(late, least);
+        assertEq(vault.queued(late), least);
+    }
+
+    function test_theSmallestRequests_dontLockTheOneBehindThem() public {
+        _requestAll(lp);
+        uint256 least = vault.previewWithdraw(1);
         for (uint256 i; i < WithdrawQueueLib.MAX_PER_CLAIM; ++i) {
-            _request(late, 1);
+            _request(late, least);
         }
         uint256 behind = _requestAll(late);
         _allCashComesIn();
 
-        assertEq(_claimIfAny(late), 0);
-        assertApproxEqAbs(vault.previewRedeem(vault.queued(late)), behind, ROUNDING, "all it owns, with no way out");
-        _claim(lp);
-        assertEq(_claimIfAny(late), 0, "with nobody in front of it either");
+        assertGe(_claim(late), WithdrawQueueLib.MAX_PER_CLAIM, "a claim that stops at the limit still pays");
+        assertApproxEqAbs(_claim(late), behind, ROUNDING, "and the next one gets to the request behind them");
+        assertEq(vault.queued(late), 0);
     }
 
     // ─── the way around the queue ─────────────────────────────────────────

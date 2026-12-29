@@ -11,7 +11,8 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 ///      as there is enough for its part and theirs.
 library WithdrawQueueLib {
     /// @dev How many requests one claim can finish. Without a limit, an LP with thousands of them could no longer fit
-    ///      its claim in a transaction; with it, the next claim goes on from there.
+    ///      its claim in a transaction; with it, the next claim goes on from there. The caller must refuse requests
+    ///      worth nothing: a claim that finished only those would have nothing to pay, revert, and never get past them.
     uint256 internal constant MAX_PER_CLAIM = 100;
 
     struct Request {

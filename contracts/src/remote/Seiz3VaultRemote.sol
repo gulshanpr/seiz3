@@ -255,7 +255,7 @@ contract Seiz3VaultRemote is
     /// @notice Redeem now if idle USDC covers it; otherwise lock the shares in the queue. Queued shares stay in
     ///         `totalSupply`, so they keep sharing gains and losses until `claimQueued` prices and pays them.
     function requestWithdraw(uint256 shares) external nonReentrant {
-        if (shares == 0) revert ZeroAmount();
+        if (previewRedeem(shares) == 0) revert ZeroAmount(); // a hundred of these would block the LP's later claims
         if (shares > balanceOf(msg.sender)) revert ExceedsBalance();
 
         if (shares <= maxRedeem(msg.sender)) {
