@@ -93,9 +93,6 @@ interface ISeiz3Vault {
 
     // ─── hook-facing (Seiz3HookRemote, the pool key's hook) ─────────────────
     function onHookFill(uint256 sold, uint256 usdcIn) external;
-    function topUpMargin(uint256 amount) external;
-    function withdrawMargin(uint256 amount) external;
-    function sweepSpotToDex() external;
 
     // ─── LP-facing (on top of ERC-4626) ───────────────────────────────────
     function requestWithdraw(uint256 shares) external;

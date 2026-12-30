@@ -38,8 +38,8 @@ import {HyperCoreGateway} from "./HyperCoreGateway.sol";
 /// @dev Implements the full ISeiz3Vault interface. What follows from the chain:
 ///        - the short is placed by the relayer a few seconds after `liquidate`, not in the same transaction, and
 ///          `syncHedge` waits for the gateway to acknowledge the order (`settled`) before it reads the result;
-///        - there is no USDC bridge to HyperCore from here: the hedge account is funded on HyperCore, and the margin
-///          moves (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `addApiWallet`) revert `NoBridge`;
+///        - there is no USDC bridge to HyperCore from here: the operator funds the hedge account on HyperCore, and the
+///          vault has no function that moves margin;
 ///        - `activateCore` only starts counting the hedge account, once the gateway shows its margin;
 ///        - the margin there is the operator's (`coreMargin`), never the LPs'. What the hedge earns or loses on top is
 ///          theirs, and since it can't be bridged back either, the operator pays a gain here (`payHedgeGain`).
@@ -101,7 +101,6 @@ contract Seiz3VaultRemote is
     uint256 public marginFloat; // USDC (6 dec) on the xyz perp account, refreshed on sync
     uint8 public pauseFlags;
     uint64 public lastUnwindAt; // last `unwindStep`; a hook fill doesn't count
-    uint32 public marginDepositDex; // kept for ISeiz3Vault: always perpDexIndex
     bool public coreFunded; // set by `activateCore`; until then the hedge account's USDC isn't counted
     uint256 public coreMargin; // USDC (6 dec) on HyperCore that is the operator's, not the LPs'
     uint256 public cashBefore; // the hedge account's cash (`usdcHeld`) when the last margin move started
@@ -130,9 +129,6 @@ contract Seiz3VaultRemote is
         uint32 perpDexIndex;
         uint8 szDecimals; // from Hyperliquid's info API (`meta`) in the deploy script
     }
-
-    /// @notice No USDC route to HyperCore from this chain: margin is funded on HyperCore, to the hedge account.
-    error NoBridge();
 
     constructor(address owner_, Wiring memory w)
         ERC20("Seiz3 Vault USDC", "abUSDC")
@@ -166,7 +162,6 @@ contract Seiz3VaultRemote is
         perpDexIndex = w.perpDexIndex;
         szDecimals = w.szDecimals;
         nvdaxIsCurrency0 = nvdax0;
-        marginDepositDex = w.perpDexIndex;
     }
 
     function _decimalsOffset() internal pure override returns (uint8) {
@@ -177,34 +172,51 @@ contract Seiz3VaultRemote is
 
     /// @notice idle USDC + inventory × Core oraclePx + what the hedge has earned or lost on HyperCore, less the gains
     ///         still vesting (`lockedGain`). The operator's margin is left out: LPs were never owed it.
-    ///         Reverts if the gateway's snapshot is stale, so share math fails closed.
+    ///         With a stale snapshot it reverts only while that leaves the value of something open unknown, so with nothing
+    ///         open LPs can always leave. Once the relayer has been gone for a day the stock counts for nothing, so they
+    ///         can leave then too (`HyperCoreGateway.valuation`).
     function totalAssets() public view override returns (uint256) {
-        return Math.saturatingSub(_holdings(), coreMargin + lockedGain());
+        (uint256 total, uint256 cash, uint64 px) = _known();
+        return Math.saturatingSub(_holdings(_counted(total, cash), px), coreMargin + lockedGain());
     }
 
     /// @dev Everything on both chains, the operator's margin included.
-    function _holdings() internal view returns (uint256 assets) {
-        assets = usdc.balanceOf(address(this)) + _countedCoreUsdc();
-        uint256 inv = inventory;
-        if (inv != 0) assets += Units.value(inv, _corePxUsdc(_oraclePx()));
+    function _holdings(uint256 core, uint64 px) internal view returns (uint256) {
+        return usdc.balanceOf(address(this)) + core + Units.value(inventory, _corePxUsdc(px));
     }
 
-    /// @dev `coreUsdc`. While the operator moves margin, the account's cash counts as it was before, so the transfer
-    ///      doesn't show, whenever it arrives. The open short's result still counts: the stock's does too.
-    function _countedCoreUsdc() internal view returns (uint256) {
-        (uint256 total, uint256 cash) = _usdcHeld();
+    /// @dev What the gateway can still tell of the hedge account, with and without the open short's result, and of the
+    ///      stock's price. Until `activateCore` there is no stock, and the account isn't counted: nothing to ask.
+    function _onCore() internal view returns (HyperCoreGateway.Basis basis, uint256 total, uint256 cash, uint64 px) {
+        if (!coreFunded) return (HyperCoreGateway.Basis.Fresh, 0, 0, 0);
+        return gateway.valuation(_stock());
+    }
+
+    /// @dev The same, reverting where there is no price to be had.
+    function _known() internal view returns (uint256 total, uint256 cash, uint64 px) {
+        HyperCoreGateway.Basis basis;
+        (basis, total, cash, px) = _onCore();
+        if (basis == HyperCoreGateway.Basis.None) _oraclePx(); // reverts, and says why
+    }
+
+    /// @dev The account as the share price counts it. While the operator moves margin, its cash counts as it was before, so
+    ///      the transfer doesn't show, whenever it arrives. The open short's result still counts: the stock's does too.
+    function _counted(uint256 total, uint256 cash) internal view returns (uint256) {
         return pauseFlags & PAUSE_FUNDING == 0 ? total : Math.saturatingSub(total + cashBefore, cash);
     }
 
-    /// @dev What the gateway shows of the hedge account, with and without the open short's result; 0 until `activateCore`.
+    /// @dev What the account holds right now, for booking margin. Reverts on a stale snapshot, also with nothing open.
     function _usdcHeld() internal view returns (uint256 total, uint256 cash) {
-        if (coreFunded) return gateway.usdcHeld();
+        HyperCoreGateway.Basis basis;
+        (basis, total, cash,) = _onCore();
+        if (basis != HyperCoreGateway.Basis.Fresh) _oraclePx();
     }
 
     /// @notice USDC the hedge has earned on HyperCore. It is the LPs' and in the share price, but the vault can't pay
     ///         it out before the operator brings it here (`payHedgeGain`).
     function hedgeGain() public view returns (uint256) {
-        return Math.saturatingSub(_countedCoreUsdc(), coreMargin);
+        (uint256 total, uint256 cash,) = _known();
+        return Math.saturatingSub(_counted(total, cash), coreMargin);
     }
 
     /// @notice What the vault has earned on liquidations and sales but doesn't count in `totalAssets` yet. It vests over
@@ -216,9 +228,10 @@ contract Seiz3VaultRemote is
 
     /// @notice USDC the hedge account holds on HyperCore, the operator's margin included: account value on the xyz DEX
     ///         (already includes the short's uPnL) plus any spot USDC. Zero until `activateCore`, which also keeps the
-    ///         seed deposit free of gateway reads (nothing has been observed yet when the deploy script runs).
+    ///         seed deposit free of gateway reads (nothing has been observed yet when the deploy script runs). As old
+    ///         as `totalAssets` allows: margin is booked by `_usdcHeld`.
     function coreUsdc() public view returns (uint256 total) {
-        (total,) = _usdcHeld();
+        (total,,) = _known();
     }
 
     /// @notice Always 0: nothing moves to HyperCore from this chain (kept for ISeiz3Vault).
@@ -241,16 +254,21 @@ contract Seiz3VaultRemote is
     ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert.
     function _depositsClosed() internal view returns (bool) {
         if (pauseFlags != 0) return true;
-        if (!coreFunded) return false; // no liquidation yet, so nothing is locked or lost
-        return !gateway.fresh() || _holdings() < coreMargin + 2 * lockedGain();
+        // as the account is: during a margin move the vault is paused
+        (HyperCoreGateway.Basis basis, uint256 core,, uint64 px) = _onCore();
+        return basis != HyperCoreGateway.Basis.Fresh || _holdings(core, px) < coreMargin + 2 * lockedGain();
     }
 
-    /// @notice Instant withdrawals are capped at idle USDC minus the margin reserve and what queued LPs are owed.
+    /// @notice Instant withdrawals are capped at idle USDC minus the margin reserve and what queued LPs are owed. 0 while
+    ///         a stale snapshot leaves the shares without a price: these two must not revert (ERC-4626).
     function maxWithdraw(address holder) public view override returns (uint256) {
-        return Math.min(super.maxWithdraw(holder), instantLiquidity());
+        uint256 shares = maxRedeem(holder);
+        return shares == 0 ? 0 : previewRedeem(shares);
     }
 
     function maxRedeem(address holder) public view override returns (uint256) {
+        (HyperCoreGateway.Basis basis,,,) = _onCore();
+        if (basis == HyperCoreGateway.Basis.None) return 0;
         return Math.min(super.maxRedeem(holder), _convertToShares(instantLiquidity(), Math.Rounding.Floor));
     }
 
@@ -388,21 +406,6 @@ contract Seiz3VaultRemote is
         _sendHedge(gap, corePx, tries, r);
     }
 
-    /// @notice No USDC route to HyperCore from this chain: the hedge account is funded on HyperCore.
-    function topUpMargin(uint256) external pure {
-        revert NoBridge();
-    }
-
-    /// @notice No USDC route back from HyperCore to this chain.
-    function withdrawMargin(uint256) external pure {
-        revert NoBridge();
-    }
-
-    /// @notice The relayer keeps the hedge account's USDC on the xyz DEX.
-    function sweepSpotToDex() external pure {
-        revert NoBridge();
-    }
-
     // ═══ unwind ════════════════════════════════════════════════════════════
 
     /// @notice Sell one chunk of NVDAx into v4 and queue a reduce-only buy of the short it no longer needs.
@@ -529,11 +532,6 @@ contract Seiz3VaultRemote is
         emit MarketAllowed(Id.unwrap(id), allowed);
     }
 
-    /// @notice Margin always sits on the perp DEX here (kept for ISeiz3Vault).
-    function setMarginDepositDex(uint32) external pure {
-        revert NoBridge();
-    }
-
     /// @notice Start counting the hedge account, once the gateway shows the margin put there (fund it on HyperCore first).
     ///         All it holds now is the operator's margin, so the share price doesn't move; from here on it follows the
     ///         hedge's result. Calling it again does nothing.
@@ -546,7 +544,7 @@ contract Seiz3VaultRemote is
         if (coreFunded) return;
         if (!gateway.coreUserExists(address(this))) revert CoreAccountMissing();
         coreFunded = true;
-        coreMargin = coreUsdc();
+        (coreMargin,) = _usdcHeld();
         if (margin == 0 || coreMargin != margin) revert LowMargin();
         emit MarginMoved(coreMargin, true);
     }
@@ -575,11 +573,6 @@ contract Seiz3VaultRemote is
         coreMargin += amount;
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit HedgeGainPaid(amount);
-    }
-
-    /// @notice The relayer holds the hedge account's keys; there is no agent wallet to add from here.
-    function addApiWallet(address, string calldata) external pure {
-        revert NoBridge();
     }
 
     function pause() external onlyOwner {
@@ -765,7 +758,12 @@ contract Seiz3VaultRemote is
 
     /// @dev Where the short should be: −inventory in Core size units.
     function _target() internal view returns (int64) {
-        return -int64(Units.toCoreSize(inventory, szDecimals));
+        return -int64(_stock());
+    }
+
+    /// @dev The stock in Core size units, rounded down.
+    function _stock() internal view returns (uint64) {
+        return Units.toCoreSize(inventory, szDecimals);
     }
 
     /// @dev With stock left, a gap within maxUnhedged is hedged. With none, the short has to be closed, or worth too little

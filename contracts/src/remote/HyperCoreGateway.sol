@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {SignedMath} from "@openzeppelin/contracts/utils/math/SignedMath.sol";
 import {PrecompileLib} from "@hyper-evm-lib/src/PrecompileLib.sol";
 import {ReceiverTemplate} from "../cre/ReceiverTemplate.sol";
 import {Units} from "../libs/Units.sol";
@@ -22,7 +23,8 @@ import {Units} from "../libs/Units.sol";
 ///         checks no signature and delivers anyone's report. While CRE is off the forwarder is an address nobody
 ///         sends from (`DeployHelpers.CRE_OFF`); with none set (address(0)) every report is refused.
 ///         A snapshot older than `maxStateAge` makes every read revert, like a failed precompile read, so the vault
-///         fails closed (no liquidations, no share pricing) instead of acting on stale HyperCore state.
+///         fails closed (no liquidations, no sales, no deposits) instead of acting on stale HyperCore state.
+///         Only `valuation`, which prices the shares of an LP who leaves, can do with an older one (`Basis`).
 ///
 ///         `settled()`: the last snapshot was stored with the acknowledgement of every order or after it, so it already
 ///         shows each fill (or rejection). The vault's `syncHedge` waits for it instead of guessing an order delay.
@@ -57,7 +59,22 @@ contract HyperCoreGateway is ReceiverTemplate {
         uint64 requestedAt; // block timestamp of the request
     }
 
+    /// @notice What the last snapshot is worth to the vault's share price (`valuation`).
+    enum Basis {
+        None, // too old, and something is open whose value has moved since; or there is no price for the stock
+        Fresh,
+        Unchanged, // too old for everything else, but nothing is open: the account is as it was
+        Floor // something is open and no snapshot has come for `GONE_AFTER`: the stock counts for nothing
+    }
+
     uint8 public constant TIF_IOC = 3;
+    /// @notice How long after the last snapshot LPs may leave a vault with something open, at the floor price. Long enough
+    ///         for the operator to bring the relayer back first, and for no withdrawal sent at the normal price to be
+    ///         mined at the lower one.
+    uint256 public constant GONE_AFTER = 1 days;
+    /// @dev A short worth less than this counts as none, as in the vault (`MIN_LIQUIDATION`): HyperCore takes no order that
+    ///      small, so the last one can stay open for long. USD 6 dec.
+    uint256 internal constant SMALL_SHORT = 12e6;
     /// @dev How far ahead of the block a snapshot's observation may be (HyperCore's clock vs block time).
     uint256 internal constant MAX_CLOCK_SKEW = 60;
 
@@ -210,6 +227,33 @@ contract HyperCoreGateway is ReceiverTemplate {
         return at != 0 && block.timestamp <= uint256(at) + maxStateAge;
     }
 
+    /// @notice What the vault prices its shares with while it holds `stock` (Core size units). Unlike the reads below, it
+    ///         doesn't revert on an old snapshot but says what that one is still good for: an LP who leaves needs less
+    ///         than a liquidation or a sale does.
+    /// @dev With no stock, no short and no order the snapshot doesn't show yet, nothing the shares are made of moves with
+    ///      the market, so the last snapshot is still right however old it is.
+    ///      With something open nobody can tell, and LPs wait for the relayer, but not for ever. After `GONE_AFTER` they may
+    ///      leave their part of the stock to the others and go. The short gains what the stock loses and the other way
+    ///      round, so a price without the stock is under the true one by about what the stock was worth.
+    /// @return basis what the others are good for; on `None`, nothing
+    /// @return usdc everything in the account, USD 6 dec: on the perp DEX, the short's uPnL included, and spot
+    /// @return cash that without what the open position has earned or lost so far (`usdcHeld`)
+    /// @return px the stock's oracle price, raw perp px; 0 on `Floor`
+    function valuation(uint64 stock) external view returns (Basis basis, uint256 usdc, uint256 cash, uint64 px) {
+        Snapshot memory s = _last;
+        (usdc, cash) = _held(s);
+        px = s.oraclePx;
+
+        if (fresh()) {
+            if (px != 0 || stock == 0) basis = Basis.Fresh;
+        } else if (s.observedAt != 0) {
+            uint256 short = SignedMath.abs(s.szi) * px; // raw px × size units is USD 6 dec
+            bool closed = s.szi == 0 || (px != 0 && short < SMALL_SHORT);
+            if (stock == 0 && closed && settled()) basis = Basis.Unchanged;
+            else if (block.timestamp > uint256(s.observedAt) + GONE_AFTER) (basis, px) = (Basis.Floor, 0);
+        }
+    }
+
     function lastSnapshot() external view returns (Snapshot memory) {
         return _last;
     }
@@ -266,7 +310,10 @@ contract HyperCoreGateway is ReceiverTemplate {
     ///         vault can tell the operator's margin from the hedge's result. Fills (by what they realise), fees and
     ///         funding change it too.
     function usdcHeld() external view returns (uint256 total, uint256 cash) {
-        Snapshot memory s = _read(perpIndex);
+        return _held(_read(perpIndex));
+    }
+
+    function _held(Snapshot memory s) internal pure returns (uint256 total, uint256 cash) {
         uint256 spot = Units.spotWeiToUsdc(s.spotUsdcWei);
         int256 value = s.accountValue;
         int256 pnl = int256(uint256(s.ntlPos)) - int256(uint256(s.entryNtl)); // a long's

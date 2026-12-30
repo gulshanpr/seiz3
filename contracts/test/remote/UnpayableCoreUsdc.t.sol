@@ -266,9 +266,10 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         assertApproxEqAbs(_leave(lp), worth, 1, "all of it is here now");
     }
 
-    /// With no fresh snapshot there is no telling what moved: the vault stays paused. Nor is there a share price: the one
-    /// held during the move is no way around that.
+    /// With no fresh snapshot there is no telling what moved: the vault stays paused. The LPs can leave at the share price
+    /// held during the move all the same: with nothing open, only the operator's margin can have changed.
     function test_marginMove_failsClosedOnAStaleSnapshot() public {
+        uint256 worth = _worth(lp);
         vm.prank(owner);
         vault.startMarginMove(TOP_UP, true);
         vm.warp(vm.getBlockTimestamp() + gateway.maxStateAge() + 1);
@@ -277,8 +278,7 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         vm.prank(owner);
         vm.expectRevert(stale);
         vault.unpause();
-        vm.expectRevert(stale);
-        vault.totalAssets();
+        assertEq(_leave(lp), worth);
     }
 
     function test_startMarginMove_needsAnActiveVault() public {

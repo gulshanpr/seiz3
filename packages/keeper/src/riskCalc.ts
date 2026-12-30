@@ -31,7 +31,7 @@
  *   - The keeper never signs HyperCore orders. The vault queues them at the HyperCoreGateway and
  *     the relayer places them.
  *   - The keeper never moves margin: there is no USDC bridge from Base to HyperCore, so the hedge
- *     account is funded on HyperCore (the vault's topUpMargin / withdrawMargin revert NoBridge).
+ *     account is funded on HyperCore.
  */
 
 import type {
