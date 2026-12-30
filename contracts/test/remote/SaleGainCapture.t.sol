@@ -70,7 +70,7 @@ contract FlashLoanSale is IMorphoFlashLoanCallback {
 ///         of a loss to the others. Gains now vest like a liquidation's discount; losses come out of what still vests.
 contract SaleGainCaptureTest is RemoteBase {
     uint256 internal constant CHUNK = 2e18; // the most one sale can move (maxUnhedged)
-    uint256 internal constant PREMIUM = 3.9086e6; // the hook's 1% after hours on CHUNK at CRASH_PX
+    uint256 internal constant PREMIUM = 3.92e6; // the hook's 1% after hours on CHUNK at CRASH_PX, up to HyperCore's next price step
     uint256 internal constant PURSE = 500e6; // pays for the stock an attacker buys
 
     address internal whale = makeAddr("whale");
