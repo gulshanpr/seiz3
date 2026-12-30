@@ -43,6 +43,15 @@ Came up with audit finding 26 (an LP leaves before a loss is posted).
 - **Cause:** [`recycleFromVault`](packages/bots/src/evmBots.ts#L86) only knows withdrawals that are paid at once.
 - **To do:** say in the log that it waits for the vault to sell its stock. If that takes too long in practice, let the bot queue the shares and call `claimQueued` in a later round.
 
+## The keeper and the relayer count dust as stock
+
+Came up with audit finding 27 (a dust tail of stock cannot pass the unwind slippage check). Minor, no funds at risk.
+
+- **Problem:** less than one Core size unit of stock (0.001 NVDA) counts as none in the vault, but not in the services. While dust is left, the relayer posts snapshots as often as with real stock, which costs it up to three times the gas. The keeper tries to sell the dust, and lets a liquidation go only on every other block meanwhile.
+- **How long:** until the next unwind, which now sells it. It takes longer only while the pool's price is outside the vault's oracle band.
+- **Cause:** the relayer's [`vaultHoldsStock`](packages/relayer/src/relayer.ts#L106) and the keeper's [`evaluate`](packages/keeper/src/riskCalc.ts#L463) check for `inventory > 0`.
+- **To do:** count whole Core size units in the relayer. In the keeper, put a liquidation ahead of selling dust, but keep selling it.
+
 ## The operations list misses a buy-back that sells nothing
 
 Came up with audit finding 09 (two sales leave a short twice the allowed drift).
@@ -202,7 +211,7 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 
 Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything now.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 77 left with the fixes up to 26, measured on 2026-12-31. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them. On its own, 28 gave 18 back. 27 still might need some.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 91 left with the fixes up to 27, measured on 2026-12-31. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them. On its own, 28 gave 18 back.
 - **To do when a fix doesn't fit:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
 
