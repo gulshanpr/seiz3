@@ -63,6 +63,16 @@ Came up with audit finding 18 (RiskParams accepts market reports from any caller
 - **To do:** pin the workflow id on both contracts when the production forwarder is set, and have `cre-on` refuse that forwarder without a pin. The gateway takes reports as soon as it trusts a forwarder, so for it the pin has to come first.
 - **Until then:** keep CRE off (`scripts/base-stack.sh sepolia cre-forwarder off`).
 
+## With Chainlink CRE on, USDC moved between spot and xyz can go missing for a moment
+
+Came up with audit finding 21, which fixed the same in the relayer. It can't happen while CRE is off, as on the live stack. Fix it before turning CRE on.
+
+- **Problem:** `scripts/base-stack.sh sepolia to-xyz <usdc>` on a running vault can fall between the workflow's reading of the perp account and its reading of the spot balance. Its report then shows the USDC in neither, or in both, and the share price is off by as much until the next snapshot. Whoever deposits or leaves at that price gains what the other LPs lose.
+- **Cause:** each node asks for the [two balances](packages/cre/src/gateway.ts#L112-L113) one after the other, and the workflow takes the [median of each field](packages/cre/src/workflow.ts#L201) by itself. So the two can also come from different nodes.
+- **Not checked:** read from the code only, not tried with a report.
+- **To do:** in each node, read the spot balance before and after the perp account, and start over if it changed. Then have the nodes agree on both balances together, not on each by itself.
+- **Until then:** keep CRE off for the gateway (`scripts/base-stack.sh sepolia cre-forwarder off`).
+
 ## With the market feed on, nobody updates the owner's cap and market flag
 
 Came up with audit finding 18. It can't happen while the feed is off, as on the live stack.
@@ -119,16 +129,6 @@ What is left of audit finding 21 (a depositor takes a part of a margin top-up). 
 - **Checked:** `test_topUp_withoutStartMarginMove_isTheLps` in `MarginTopUpCapture.t.sol`.
 - **To do:** let the bots raise an alert when [`usdcHeld`](contracts/src/remote/HyperCoreGateway.sol#L268)'s cash changes by more than a few USDC while the position stays the same and no margin move is under way.
 - **Until then:** move margin only with the script. It needs the new vault: the one that is live has no `startMarginMove`.
-
-## USDC moved between spot and xyz can show in neither for a moment
-
-Came up while fixing finding 21, and has the same effect. Not seen live: it needs a transfer in the same few milliseconds as a snapshot.
-
-- **Problem:** `scripts/base-stack.sh sepolia to-xyz <usdc>` on a running vault can fall between the relayer's two readings. That snapshot shows the USDC in neither balance, or in both, and the share price is off by as much until the next one.
-- **Cause:** the relayer asks for the [perp and the spot balance](packages/relayer/src/hyperliquid.ts#L71) in separate requests at the same time.
-- **Checked:** in a Foundry test on 2026-12-31, with all 20,000 USDC of margin missing from one snapshot, a depositor as large as the only other LP left with 11,111 of that LP's 100,000 USDC. During a margin move it does no harm: the vault waits for the exact amount (`test_unpause_isNotFooledByMarginThatShowsTwice`).
-- **To do:** let the relayer read the spot balance before and after the perp one, and start over if the two differ.
-- **Until then:** announce it as a move of 0: `startMarginMove(0, true)` on the vault, then `to-xyz`, then `scripts/base-stack.sh sepolia margin 0`.
 
 ## The new `activate` hasn't run on Base Sepolia yet
 
@@ -227,3 +227,4 @@ Applies to every finding, not just 19. Nothing to fix in the code.
 - **When:** redeploy once, after the audit is done. Findings 22 and 28 still change the vault, and 28 the hook too, so an earlier redeploy would have to be repeated.
 - **From where:** the top branch of the stack, or after merging all of its pull requests. `main` and `improve-contract` don't have the fixes yet.
 - **Before the new contracts, or together with them:** the new relayer, keeper and risk engine, and ETH for the relayer. The new stack uses the same relayer account unless `BASE_RELAYER_PRIVATE_KEY` changes. The other entries that mention the redeploy have the details.
+- **Until the new relayer runs:** don't use `to-xyz` or `from-xyz` while LPs have money in the vault. The old relayer can miss USDC on its way between the two balances, and the share price is off by as much until its next snapshot.
