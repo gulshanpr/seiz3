@@ -204,10 +204,13 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         uint256 worth = _worth(lp);
         uint256 gain = vault.hedgeGain();
         uint64 was = uint64(core.dexBalance(hedge, DEX));
-        margin = uint64(bound(margin, was - CORE_MARGIN, 1_000_000_000e6)); // the operator may take out all of its own
+        // the operator may take out all of its own, but HyperCore keeps what the open short has lost
+        int256 lost = -core.uPnl(hedge);
+        uint64 least =
+            uint64(uint256(lost > int256(uint256(was - CORE_MARGIN)) ? lost : int256(uint256(was - CORE_MARGIN))));
+        margin = uint64(bound(margin, least, 1_000_000_000e6));
 
-        vm.prank(owner);
-        vault.startMarginMove();
+        _announceMove(margin);
         assertEq(_worth(lp), worth, "before it shows on the gateway");
         core.forceDexBalance(hedge, margin);
         _post(gateway.executedNonce());
@@ -227,7 +230,7 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         vm.expectEmit(address(vault));
         emit ISeiz3Vault.Paused(true);
         vm.prank(owner);
-        vault.startMarginMove();
+        vault.startMarginMove(TOP_UP, true);
 
         assertEq(vault.maxDeposit(lp2), 0);
         vm.expectRevert(ISeiz3Vault.VaultPaused.selector);
@@ -238,27 +241,22 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         assertEq(capacity, 0, "the hook sells nothing either");
         vm.prank(lp2);
         assertGe(vault.redeem(other, lp2, lp2), LP_DEPOSIT - 1);
-
-        // a second start would take the margin that has arrived by now for the hedge's
-        vm.prank(owner);
-        vm.expectRevert(ISeiz3Vault.VaultPaused.selector);
-        vault.startMarginMove();
     }
 
     /// The operator can't leave with the LPs' gain. It can once it has paid them.
     function test_marginMove_cantTakeTheHedgesGainAlong() public {
         uint256 gain = _earnOnTheHedge();
         uint256 worth = _worth(lp);
-        vm.prank(owner);
-        vault.startMarginMove();
-        core.forceDexBalance(hedge, 0); // the operator took everything
-        _post(gateway.executedNonce());
         vm.startPrank(owner);
         vm.expectRevert(ISeiz3Vault.ExceedsCore.selector);
-        vault.unpause();
-        assertEq(_worth(lp), worth, "the share price still counts it");
+        vault.startMarginMove(CORE_MARGIN + gain, false); // everything
 
         vault.payHedgeGain(gain);
+        vault.startMarginMove(CORE_MARGIN + gain, false);
+        vm.stopPrank();
+        core.forceDexBalance(hedge, 0);
+        _post(gateway.executedNonce());
+        vm.startPrank(owner);
         vm.expectEmit(address(vault));
         emit ISeiz3Vault.MarginMoved(CORE_MARGIN + gain, false);
         vault.unpause();
@@ -272,7 +270,7 @@ contract UnpayableCoreUsdcTest is RemoteBase {
     /// held during the move is no way around that.
     function test_marginMove_failsClosedOnAStaleSnapshot() public {
         vm.prank(owner);
-        vault.startMarginMove();
+        vault.startMarginMove(TOP_UP, true);
         vm.warp(vm.getBlockTimestamp() + gateway.maxStateAge() + 1);
         bytes memory stale =
             abi.encodeWithSelector(HyperCoreGateway.StaleState.selector, gateway.lastSnapshot().observedAt);
@@ -287,14 +285,14 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         Seiz3VaultRemote v = _freshVault();
         vm.prank(owner);
         vm.expectRevert(ISeiz3Vault.CoreAccountMissing.selector);
-        v.startMarginMove();
+        v.startMarginMove(TOP_UP, true);
     }
 
     function test_operatorCalls_areTheOwnersOnly() public {
         bytes memory notOwner = abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, lp2);
         vm.startPrank(lp2);
         vm.expectRevert(notOwner);
-        vault.startMarginMove();
+        vault.startMarginMove(TOP_UP, true);
         vm.expectRevert(notOwner);
         vault.payHedgeGain(1);
         vm.stopPrank();
@@ -313,16 +311,6 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         uint256 shares = vault.maxRedeem(who);
         vm.prank(who);
         out = vault.redeem(shares, who, who);
-    }
-
-    /// @dev The operator's whole move: the hedge account's balance on HyperCore becomes `balance`.
-    function _moveMargin(uint64 balance) internal {
-        vm.prank(owner);
-        vault.startMarginMove();
-        core.forceDexBalance(hedge, balance);
-        _post(gateway.executedNonce());
-        vm.prank(owner);
-        vault.unpause();
     }
 
     /// @dev The stock falls while the vault holds it, and the vault sells all of it: flat, with a gain on HyperCore.

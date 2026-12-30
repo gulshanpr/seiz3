@@ -243,12 +243,7 @@ contract MarginLimitPauseTest is RemoteBase {
 
     /// @dev The operator moves margin until the account, with what its short has earned or lost, is worth `value`.
     function _setAccountValue(uint256 value) internal {
-        vm.prank(owner);
-        vault.startMarginMove();
-        core.forceDexBalance(hedge, uint64(uint256(int256(value) - core.uPnl(hedge))));
-        _post(gateway.executedNonce());
-        vm.prank(owner);
-        vault.unpause();
+        _moveMargin(uint64(uint256(int256(value) - core.uPnl(hedge))));
         assertEq(core.accountValue(hedge), value);
     }
 

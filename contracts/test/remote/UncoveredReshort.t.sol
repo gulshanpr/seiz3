@@ -303,12 +303,7 @@ contract UncoveredReshortTest is RemoteBase {
 
     /// @dev What `base-stack.sh margin` does.
     function _topUp(uint256 value) internal {
-        vm.prank(owner);
-        vault.startMarginMove();
-        core.forceDexBalance(hedge, uint64(value));
-        _post(gateway.executedNonce());
-        vm.prank(owner);
-        vault.unpause();
+        _moveMargin(uint64(value));
     }
 
     function _syncAs(address who) internal {

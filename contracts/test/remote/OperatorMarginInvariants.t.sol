@@ -24,11 +24,11 @@ contract OperatorMarginInvariantsTest is SharePriceInvariantsTest {
     /// @dev Up or down, down to what the hedge has earned: that is not the operator's to take.
     function doMoveMargin(uint64 margin) external {
         uint256 before = _worth(lp);
-        vm.prank(owner);
-        vault.startMarginMove();
         uint64 was = core.dexBalance(hedge, DEX);
         uint256 own = vault.coreMargin();
-        core.forceDexBalance(hedge, uint64(bound(margin, was > own ? was - own : 0, 1_000_000e6)));
+        margin = uint64(bound(margin, was > own ? was - own : 0, 1_000_000e6));
+        _announceMove(margin);
+        core.forceDexBalance(hedge, margin);
         _post(gateway.executedNonce());
         uint256 shown = _worth(lp); // what vested in that second is not the move's
         vm.prank(owner);
