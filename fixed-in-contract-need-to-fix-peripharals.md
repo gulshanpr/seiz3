@@ -143,9 +143,9 @@ Came up with audit finding 15 too. The live vault was activated with the old cod
 Came up with audit finding 20 (liquidation before activation), and is a lead in the audit report ("Two vaults can share one hedge account"). Fixed in `scripts/base-stack.sh <net> activate`, which refuses. What is left is in the contracts: `activateCore` called by hand doesn't check.
 
 - **Problem:** every deploy uses the same hedge account. If an earlier vault's short is still open there at activation, the new LPs carry what it earns or loses, without any stock against it, until somebody calls `syncHedge`.
-- **Cause:** [`activateCore`](contracts/src/remote/Seiz3VaultRemote.sol#L547) checks the account's balance, not its position.
+- **Cause:** [`activateCore`](contracts/src/remote/Seiz3VaultRemote.sol#L545) checks the account's balance, not its position.
 - **Checked:** in a Foundry test on 2026-12-31, with 40 NVDA left short, a price drop of 10% raised `totalAssets` from 100,000 to 100,782 USDC. A rise costs the LPs as much. The script was checked on a local stack with the real relayer: it refused, a stranger closed the short through the new vault, and then it activated. The live hedge account had no position on 2026-12-31.
-- **To do:** in `activateCore`, `if (_shortNotional(_shortOnCore(), _corePxUsdc(_oraclePx())) >= MIN_LIQUIDATION) revert HedgeDrift();`. It takes 56 of the 93 bytes left, and findings 22 and 28 about 36, so there is room for all three and nothing else (see "The vault is close to the contract size limit").
+- **To do:** in `activateCore`, `if (_shortNotional(_shortOnCore(), _corePxUsdc(_oraclePx())) >= MIN_LIQUIDATION) revert HedgeDrift();`. It takes 45 of the 68 bytes left. Finding 28 gives 18 back, so both fit (see "The vault is close to the contract size limit").
 - **Until then:** activate only with the script.
 
 ## The new vault needs the new keeper and risk engine first
@@ -160,14 +160,22 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 
 ## Stock without a short can't be sold until finding 28 is fixed
 
-Came up with audit finding 17 (`syncHedge` clears the margin pause by itself). It belongs in the contracts: the open findings 28 and 22. What is below is what they have to keep of 17's fix.
+Came up with audit finding 17 (`syncHedge` clears the margin pause by itself). It belongs in the contracts: the open finding 28. Finding 22 is fixed: `marginShortfall` counts stock without a short, so the alert below says the right amount and the keeper doesn't sync for nothing.
 
 - **Problem:** when HyperCore closes the short for lack of margin and the account can't carry a new one, the vault now stays paused with nothing in flight. Selling the stock would be the way out, but `unwindStep` and the hook refuse it. The only way out today is more margin.
-- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L705) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L203) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
+- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L698) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L203) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
 - **For 28:** make both checks one-sided, `if (gap > int64(room)) revert HedgeDrift();` in the vault and the same in the hook. Five tests expect the old rule and have to change: `test_unwind_neverSellsStockTheShortDoesNotCover`, two in `UnwindDrift.t.sol` and two in `HookFillDrift.t.sol`.
-- **For 22:** the report's diff takes the shortfall from the short alone. For stock without a short that is 0, and the keeper [syncs a paused vault with no shortfall](packages/keeper/src/riskCalc.ts#L450), so it would send a useless sync on every tick until its breaker opens. Take the larger of the short and the stock in [`marginShortfall`](contracts/src/remote/Seiz3VaultRemote.sol#L509).
-- **Checked:** in a Foundry test on 2026-12-30 with both changes on top of 17, `unwindStep` sold all 40 NVDA in 20 steps without an order to HyperCore, and the vault opened again. With the report's diff for 22 the shortfall was 0 instead of 10,177 USDC. Both changes together leave 55 bytes of the vault.
+- **Checked:** in a Foundry fuzz test on 2026-12-31 with this change on top of 22, the keeper's rule sold all the bare stock, one step per tick, and the vault opened again.
 - **Until then:** top up with `scripts/base-stack.sh <net> margin <usdc>`. The bots' low-margin alert says how much is missing. Send at least that: with less, the vault may still send the short, but it stays paused.
+
+## `marginTarget` is a little low while the short is over the stock
+
+Came up with audit finding 22 (the margin view reports no shortfall while the vault is paused). The report's fix mentions it in a comment. It belongs in the contracts and the keeper. No funds at risk.
+
+- **Problem:** `marginTarget()` is the margin for one more liquidation at the cap, on top of the stock. A liquidation counts the short instead. With the short up to `maxUnhedged` over the stock, an account funded to exactly `marginTarget()` is refused a liquidation at the cap (`LowMargin`).
+- **Checked:** in a Foundry test on 2026-12-31 at the default settings, 170 USDC were missing, for a short 2 NVDA over the stock. It ends with the next unwind, which buys that part back.
+- **Why it isn't in 22:** the keeper's [`carriedShort`](packages/keeper/src/riskCalc.ts#L270) divides by `marginTarget` and counts the stock itself. With only the vault changed, it would size liquidations too small.
+- **To do:** price [`marginTarget`](contracts/src/remote/Seiz3VaultRemote.sol#L501) by the vault's `_shortToCarry`, as `marginShortfall` is, and make `carriedShort` use the same short. The two have to go live together.
 
 ## An LP who queues and never claims costs the others part of their gains
 
@@ -181,10 +189,10 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 
 ## The vault is close to the contract size limit
 
-Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything yet: the fixes up to 17 fit, and so do 22 and 28.
+Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything yet: the fixes up to 22 fit, and so does 28.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 93 left with the fixes up to 21. Measured on 2026-12-31 with a trial of 28 and 22 on top: 57 left. 27 still might need some.
-- **To do when a fix doesn't fit:** remove the five functions that only revert with [`NoBridge`](contracts/src/remote/Seiz3VaultRemote.sol#L135) (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`), three of them also from [`ISeiz3Vault`](contracts/src/interfaces/ISeiz3Vault.sol). Only `test_marginMoves_haveNoBridge` calls them. That leaves 323 bytes instead of 93.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 68 left with the fixes up to 22, and 86 with a trial of 28 on top, measured on 2026-12-31. 27 still might need some.
+- **To do when a fix doesn't fit:** remove the five functions that only revert with [`NoBridge`](contracts/src/remote/Seiz3VaultRemote.sol#L135) (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`), three of them also from [`ISeiz3Vault`](contracts/src/interfaces/ISeiz3Vault.sol). Only `test_marginMoves_haveNoBridge` calls them. That leaves 298 bytes instead of 68.
 - **If that isn't enough:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
 

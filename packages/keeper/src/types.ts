@@ -72,7 +72,7 @@ export interface VaultState {
   readonly queueOwed: bigint;
   /** vault.coreUsdc(): xyz account value (incl. the short's uPnL) + Core spot USDC */
   readonly coreUsdc: bigint;
-  /** vault.marginShortfall(): USDC missing to hold the target short with buffer */
+  /** vault.marginShortfall(): USDC missing for a sync now not to pause the vault; 0 means a sync clears a margin pause */
   readonly marginShortfall: bigint;
   /** vault.marginTarget(): margin for the target short plus one max-size liquidation */
   readonly marginTarget: bigint;
