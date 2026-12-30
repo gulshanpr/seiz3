@@ -58,7 +58,7 @@ Came up with audit finding 10 (the gateway settles an order against an old posit
 Came up with audit finding 18 (RiskParams accepts market reports from any caller of the forwarder), and is a lead in the audit report ("The production forwarder path pins no workflow"). It can't happen while CRE is off, as on the live stack. Fix it before turning CRE on.
 
 - **Problem:** Chainlink's production forwarder checks that a report is signed, not whose workflow it comes from. Without a pinned workflow, somebody else's could stop every liquidation through RiskParams, or set the vault's share price through the gateway.
-- **Cause:** nothing in the repository calls `setExpectedWorkflowId` or `setExpectedAuthor`. [`DeployRemote`](contracts/script/DeployRemote.s.sol#L75) with `CRE_PRODUCTION=true` trusts the forwarder and stops there, and [`cre-on`](scripts/base-stack.sh#L761) doesn't check for a pin.
+- **Cause:** nothing in the repository calls `setExpectedWorkflowId` or `setExpectedAuthor`. [`DeployRemote`](contracts/script/DeployRemote.s.sol#L75) with `CRE_PRODUCTION=true` trusts the forwarder and stops there, and [`cre-on`](scripts/base-stack.sh#L812) doesn't check for a pin.
 - **Not checked:** who can deploy a workflow that writes to our contracts. Chainlink's guide for consumer contracts tells you to pin the workflow id either way.
 - **To do:** pin the workflow id on both contracts when the production forwarder is set, and have `cre-on` refuse that forwarder without a pin. The gateway takes reports as soon as it trusts a forwarder, so for it the pin has to come first.
 - **Until then:** keep CRE off (`scripts/base-stack.sh sepolia cre-forwarder off`).
@@ -114,9 +114,9 @@ Came up with audit finding 14 (a liquidation at the margin limit pauses the vaul
 
 Came up with audit finding 15 (activation adds the hedge margin to the share price) and belongs to finding 21. This one is in the contracts. It can't happen with `scripts/base-stack.sh <net> margin <usdc>`, which does the steps in order and waits.
 
-- **Problem:** there are two ways to get it wrong by hand. The operator sends margin without [`startMarginMove`](contracts/src/remote/Seiz3VaultRemote.sol#L554), or calls [`unpause`](contracts/src/remote/Seiz3VaultRemote.sol#L584) before the gateway shows the transfer. Either way the next snapshot counts the top-up as the hedge's gain, and whoever deposited just before it takes a part.
+- **Problem:** there are two ways to get it wrong by hand. The operator sends margin without [`startMarginMove`](contracts/src/remote/Seiz3VaultRemote.sol#L555), or calls [`unpause`](contracts/src/remote/Seiz3VaultRemote.sol#L585) before the gateway shows the transfer. Either way the next snapshot counts the top-up as the hedge's gain, and whoever deposited just before it takes a part. When margin is taken out it is the other way round: the LPs pay for it.
 - **Cause:** `unpause` books what the gateway shows, which can be up to `maxStateAge` (120 seconds) old. It isn't told how much was sent.
-- **Checked:** in Foundry tests on 2026-12-30, a depositor as large as the only other LP left with half of the top-up both ways, paid with the other LP's USDC. With the steps in order it gained nothing.
+- **Checked:** in Foundry tests on 2026-12-30, a depositor as large as the only other LP left with half of the top-up both ways, paid with the other LP's USDC. With the steps in order it gained nothing. On 2026-12-31, half of 20,000 USDC of margin taken out and `unpause` called too early cost the only LP 10,000 of its 100,000 USDC; in order, nothing.
 - **To do:** give `startMarginMove` the amount, as `activateCore` has now, and let `unpause` revert until the gateway shows it. An open short's result and the fees blur the amount, so allow for that (the script counts half of it as shown). The contract can't see margin sent without `startMarginMove`: the bots could raise an alert for it.
 - **Until then:** move margin only with the script.
 
@@ -124,9 +124,29 @@ Came up with audit finding 15 (activation adds the hedge margin to the share pri
 
 Came up with audit finding 15 too. The live vault was activated with the old code and can't be upgraded, so the fix arrives with the redeploy.
 
-- **What changed:** `scripts/base-stack.sh sepolia activate` now reads the hedge account's balance from HyperCore, passes it to `activateCore` and waits until the gateway shows it. `activateCore(0)` reverts with `LowMargin`.
+- **What changed:** `scripts/base-stack.sh sepolia activate` now reads the hedge account's balance from HyperCore, passes it to `activateCore` and waits until the gateway shows the same. `activateCore` reverts with `LowMargin` on any other amount, and on 0: also when the gateway still shows margin that has left the account, which the LPs used to pay for (found while checking finding 20). It also refuses while the account has 12 USDC or more of NVDA open (next entry), and says how to close it.
 - **Checked:** the whole command on a local stack with the real relayer, and reading a balance from HyperCore's testnet. Not the two together.
 - **To do with the redeploy:** fund the hedge account, start the relayer, run `activate`, and check that the "operator margin" it prints is all that the hedge account holds. Do this before LPs deposit.
+
+## Activated by hand, a new vault can take over an old vault's short
+
+Came up with audit finding 20 (liquidation before activation), and is a lead in the audit report ("Two vaults can share one hedge account"). Fixed in `scripts/base-stack.sh <net> activate`, which refuses. What is left is in the contracts: `activateCore` called by hand doesn't check.
+
+- **Problem:** every deploy uses the same hedge account. If an earlier vault's short is still open there at activation, the new LPs carry what it earns or loses, without any stock against it, until somebody calls `syncHedge`.
+- **Cause:** [`activateCore`](contracts/src/remote/Seiz3VaultRemote.sol#L542) checks the account's balance, not its position.
+- **Checked:** in a Foundry test on 2026-12-31, with 40 NVDA left short, a price drop of 10% raised `totalAssets` from 100,000 to 100,782 USDC. A rise costs the LPs as much. The script was checked on a local stack with the real relayer: it refused, a stranger closed the short through the new vault, and then it activated. The live hedge account had no position on 2026-12-31.
+- **To do:** in `activateCore`, `if (_shortNotional(_shortOnCore(), _corePxUsdc(_oraclePx())) >= MIN_LIQUIDATION) revert HedgeDrift();`. It takes 56 of the 80 bytes left, and findings 22 and 28 need 26, so make room first (see "The vault is close to the contract size limit").
+- **Until then:** activate only with the script.
+
+## The price moves during a margin move are the operator's
+
+Came up while checking finding 20, and belongs to finding 21. By design since finding 04 and in the README, but it can cost either side real money. It needs a vault with stock.
+
+- **Problem:** between `startMarginMove` and `unpause` the share price follows the stock but not the short. The LPs keep the stock's price move, and the operator gets the opposite one on its margin.
+- **Cause:** [`_countedCoreUsdc`](contracts/src/remote/Seiz3VaultRemote.sol#L192) holds the HyperCore part still, and [`unpause`](contracts/src/remote/Seiz3VaultRemote.sol#L585) books everything that changed as margin, the short's result included.
+- **Checked:** in a Foundry test on 2026-12-31 with 40 NVDA hedged. The price rose 9% during a move: the LPs gained 704 USDC and the operator's margin lost 704.
+- **To do:** once `startMarginMove` knows the amount (see "Margin moved by hand can still raise the share price"), let `unpause` book only that and leave the short's result to the LPs. An LP who leaves during the move would then still take a price move from the others, so decide whether exits wait too.
+- **Until then:** move margin while the vault holds no stock, or keep the move to a minute or two.
 
 ## The new vault needs the new keeper and risk engine first
 
@@ -143,7 +163,7 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 Came up with audit finding 17 (`syncHedge` clears the margin pause by itself). It belongs in the contracts: the open findings 28 and 22. What is below is what they have to keep of 17's fix.
 
 - **Problem:** when HyperCore closes the short for lack of margin and the account can't carry a new one, the vault now stays paused with nothing in flight. Selling the stock would be the way out, but `unwindStep` and the hook refuse it. The only way out today is more margin.
-- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L692) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L203) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
+- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L693) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L203) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
 - **For 28:** make both checks one-sided, `if (gap > int64(room)) revert HedgeDrift();` in the vault and the same in the hook. Five tests expect the old rule and have to change: `test_unwind_neverSellsStockTheShortDoesNotCover`, two in `UnwindDrift.t.sol` and two in `HookFillDrift.t.sol`.
 - **For 22:** the report's diff takes the shortfall from the short alone. For stock without a short that is 0, and the keeper [syncs a paused vault with no shortfall](packages/keeper/src/riskCalc.ts#L450), so it would send a useless sync on every tick until its breaker opens. Take the larger of the short and the stock in [`marginShortfall`](contracts/src/remote/Seiz3VaultRemote.sol#L504).
 - **Checked:** in a Foundry test on 2026-12-30 with both changes on top of 17, `unwindStep` sold all 40 NVDA in 20 steps without an order to HyperCore, and the vault opened again. With the report's diff for 22 the shortfall was 0 instead of 10,177 USDC. Both changes together leave 55 bytes of the vault.
@@ -163,7 +183,7 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 
 Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything yet: the fixes up to 17 fit, and so do 22 and 28.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 81 left with the fixes up to 17. Measured on 2026-12-30 with a trial of 28 and 22 on top: 55 left. Findings 18, 19 and 20 don't change the vault. 27 still might.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 81 left with the fixes up to 17, and 80 with 20. Measured on 2026-12-30 with a trial of 28 and 22 on top: 55 left. Findings 18 and 19 don't change the vault, 20 takes one byte. 27 still might.
 - **To do when a fix doesn't fit:** remove the five functions that only revert with [`NoBridge`](contracts/src/remote/Seiz3VaultRemote.sol#L134) (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`), three of them also from [`ISeiz3Vault`](contracts/src/interfaces/ISeiz3Vault.sol). Only `test_marginMoves_haveNoBridge` calls them. That leaves 311 bytes instead of 81.
 - **If that isn't enough:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.

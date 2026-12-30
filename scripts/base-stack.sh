@@ -33,7 +33,8 @@
 #   scripts/base-stack.sh sepolia hedge-status # fund the hedge account on HyperCore (Send USDC in the app), then:
 #   scripts/base-stack.sh sepolia to-xyz 120   # its spot USDC → the xyz DEX (the short's margin)
 #   scripts/base-stack.sh sepolia relayer      # own terminal: BACKEND=hyperliquid
-#   scripts/base-stack.sh sepolia activate     # after the last transfer: waits until the gateway shows all of it
+#   scripts/base-stack.sh sepolia activate     # after the last transfer: waits until the gateway shows the new balance.
+#                                              # Refuses while an earlier vault's short is open on the hedge account
 #   scripts/base-stack.sh sepolia margin 50    # later top-ups (or -50): move USDC on HyperCore only while this runs, or
 #                                              # the share price counts it as the LPs'
 #   scripts/base-stack.sh sepolia pay-gain     # pay the LPs what the hedge earned on HyperCore (best once flat)
@@ -313,24 +314,75 @@ hedge_usdc6() {
   fi
 }
 
-# the vault starts counting the hedge account's HyperCore USDC once the gateway shows all of it. The vault refuses a
-# snapshot from before the last transfer: that margin would come in later, as the LPs'
+# what the hedge account has open on HyperCore right now, long or short: USDC 6 dec at the oracle price
+hedge_open_usdc6() {
+  if sim; then
+    local core szi
+    core=$(json "$INFRA_JSON" core)
+    szi=$(call "$core" "szi(address)(int64)" "$HEDGE")
+    echo $((${szi#-} * $(call "$core" "oraclePx()(uint64)")))
+  else
+    hedge_admin snapshot | node -e '
+      let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        const { szi, oraclePx } = JSON.parse(s);
+        console.log(String(BigInt(szi.replace("-", "")) * BigInt(oraclePx)));
+      });'
+  fi
+}
+
+# A position from before activation isn't the new vault's (every deploy uses the same hedge account), but its LPs would
+# carry what it earns or loses from then on. Under MIN_LIQUIDATION it may stay: HyperCore takes no order that small.
+refuse_open_position() {
+  local vault=$1 open least
+  open=$(hedge_open_usdc6)
+  least=$(call "$vault" "MIN_LIQUIDATION()(uint256)")
+  ((open >= least)) || return 0
+  echo "$HEDGE still has $(usd "$open") USDC of NVDA open on HyperCore, from before this vault. Close it first:" \
+    "unwind the vault it belongs to, or, if that one is gone, call syncHedge() on $vault with the relayer running" \
+    "(twice: once to send the order, once after it filled)" >&2
+  exit 1
+}
+
+# the gateway's last snapshot, its fields in the order of HyperCoreGateway.Snapshot
+last_snapshot() {
+  cast call "$(json "$DEP_JSON" hyperCoreGateway)" --rpc-url "$RPC" \
+    "lastSnapshot()((uint64,int64,uint64,int64,uint64,uint64,uint64,uint64,uint64,uint32,bool,uint64))" |
+    tr -d '()' | tr ',' ' ' | awk '{for (i = 1; i <= NF; i++) if ($i !~ /^\[/) printf "%s ", $i}'
+}
+
+# the vault starts counting the hedge account's HyperCore USDC once the gateway shows what is there, no less and no more.
+# From a snapshot of before the last transfer, margin sent since would come in later as the LPs', and the LPs would pay
+# for margin taken out since
 activate() {
-  local vault margin behind reason
+  local vault
   vault=$(json "$DEP_JSON" vault)
+  [[ $(call "$vault" "coreFunded()(bool)") == true ]] || activate_core "$vault"
+  echo "vault counts the hedge account: coreUsdc $(usd "$(call "$vault" "coreUsdc()(uint256)")") USDC, operator margin" \
+    "$(usd "$(call "$vault" "coreMargin()(uint256)")"), totalAssets $(usd "$(call "$vault" "totalAssets()(uint256)")")"
+}
+
+activate_core() {
+  local vault=$1 margin behind reason snap value spot shown
+  refuse_open_position "$vault"
   margin=$(hedge_usdc6)
   [[ $margin != 0 ]] || { echo "nothing on HyperCore for $HEDGE: fund it first" >&2; exit 1; }
   # what the vault says while the gateway is behind HyperCore; waiting helps with nothing else
   behind="$(cast sig "CoreAccountMissing()")|$(cast sig "LowMargin()")|$(cast sig "StaleState(uint64)")"
-  until reason=$(cast call "$vault" "activateCore(uint256)" "$margin" --from "$DEPLOYER" --rpc-url "$RPC" 2>&1); do
-    [[ $reason =~ $behind ]] || { echo "$reason" >&2; exit 1; }
+  while true; do
+    snap=$(last_snapshot)
+    read -r _ _ _ value _ _ spot _ <<<"$snap"
+    shown=$((value + spot / 100))
+    # the same but for 0.1 USDC: a position too small to close moves the balance a little between two looks
+    if ((shown - margin <= 100000 && margin - shown <= 100000)); then
+      reason=$(cast call "$vault" "activateCore(uint256)" "$shown" --from "$DEPLOYER" --rpc-url "$RPC" 2>&1) && break
+      [[ $reason =~ $behind ]] || { echo "$reason" >&2; exit 1; }
+    fi
     echo "waiting for the relayer to show the $(usd "$margin") USDC of $HEDGE (scripts/base-stack.sh $NET relayer)…"
     sleep 3
-    margin=$(hedge_usdc6) # it may have moved: another transfer, or a short left open there
+    margin=$(hedge_usdc6) # it may have moved again
   done
-  send "$vault" "activateCore(uint256)" "$margin"
-  echo "vault counts the hedge account: coreUsdc $(usd "$(call "$vault" "coreUsdc()(uint256)")") USDC, operator margin" \
-    "$(usd "$(call "$vault" "coreMargin()(uint256)")"), totalAssets $(usd "$(call "$vault" "totalAssets()(uint256)")")"
+  refuse_open_position "$vault" # the wait may have been long
+  send "$vault" "activateCore(uint256)" "$shown"
 }
 
 # margin <usdc>: the operator adds margin on HyperCore, or takes some out (margin -50). The vault is paused and its share
@@ -688,9 +740,8 @@ status() {
   gateway=$(json "$DEP_JSON" hyperCoreGateway)
   usdc=$(json "$DEP_JSON" usdc)
   now=$(cast block latest -f timestamp --rpc-url "$RPC")
-  snap=$(cast call "$gateway" "lastSnapshot()((uint64,int64,uint64,int64,uint64,uint64,uint64,uint64,uint64,uint32,bool,uint64))" \
-    --rpc-url "$RPC" | tr -d '()' | tr ',' ' ')
-  read -r at szi _ value _ _ _ opx _ _ exists ack <<<"$(awk '{for (i = 1; i <= NF; i++) if ($i !~ /^\[/) printf "%s ", $i}' <<<"$snap")"
+  snap=$(last_snapshot)
+  read -r at szi _ value _ _ _ opx _ _ exists ack <<<"$snap"
   echo "vault        $vault ($NETWORK)"
   echo "gateway      $gateway  orders=$(call "$gateway" "actionCount()(uint64)") acked=$ack settled=$(call "$gateway" "settled()(bool)")"
   echo "hedge acct   $HEDGE  szi=$szi  xyz value=\$$(usd "${value:-0}")  oracle=\$$(usd $((${opx:-0} * 10 ** SZ_DECIMALS)))  exists=$exists  age=$((now - ${at:-0}))s"

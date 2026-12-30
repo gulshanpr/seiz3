@@ -536,14 +536,15 @@ contract Seiz3VaultRemote is
     ///         hedge's result. Calling it again does nothing.
     /// @dev The gateway shows the account as it was up to `maxStateAge` ago. Margin sent after that would be missing from
     ///      `coreMargin` and raise the share price with the next snapshot, for anyone who deposits in between to share.
+    ///      Margin taken out after that would still be in `coreMargin`, and the LPs would pay for it.
     /// @param margin USDC (6 dec) the hedge account holds on HyperCore: all of it, not just the last transfer. Reverts
-    ///        until the gateway shows as much, and on 0.
+    ///        until the gateway shows just that, no less and no more, and on 0.
     function activateCore(uint256 margin) external onlyOwner nonReentrant {
         if (coreFunded) return;
         if (!gateway.coreUserExists(address(this))) revert CoreAccountMissing();
         coreFunded = true;
         coreMargin = coreUsdc();
-        if (margin == 0 || coreMargin < margin) revert LowMargin();
+        if (margin == 0 || coreMargin != margin) revert LowMargin();
         emit MarginMoved(coreMargin, true);
     }
 
