@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
+import {Units} from "../../src/libs/Units.sol";
 import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
 import {RemoteBase} from "./RemoteBase.sol";
 
@@ -11,7 +12,7 @@ import {RemoteBase} from "./RemoteBase.sol";
 ///         hedge account as it was up to `maxStateAge` ago: margin sent after that snapshot wasn't in it, and came in
 ///         with the next one as if the hedge had earned it. In the first test here, before this fix, the attacker left
 ///         with half of it, paid with the other LP's USDC. Now the operator says what the account holds, and activation
-///         waits until the gateway shows it.
+///         waits until the gateway shows it: no less, and no more either (found while checking finding 20).
 /// @dev Each test starts just before activation, with one LP in the vault.
 contract ActivationSharePriceTest is RemoteBase {
     address internal attacker = makeAddr("attacker");
@@ -83,24 +84,25 @@ contract ActivationSharePriceTest is RemoteBase {
         assertApproxEqAbs(vault.maxWithdraw(lp), LP_DEPOSIT, 1, "the LP can't leave with its whole deposit");
     }
 
-    /// All the gateway shows is booked, also what the operator didn't mention. Less than it said, and nothing happens.
-    function testFuzz_activateCore_booksAllThatShowsOrNothing(uint64 shown, uint64 margin) public {
+    /// What the operator says and what the gateway shows are the same, or nothing happens.
+    function testFuzz_activateCore_booksAllThatShowsOrNothing(uint64 shown, uint64 margin, bool same) public {
         shown = uint64(bound(shown, 0, 1000 * CORE_MARGIN));
-        margin = uint64(bound(margin, 0, 1000 * CORE_MARGIN));
+        margin = same ? shown : uint64(bound(margin, 0, 1000 * CORE_MARGIN));
         core.forceDexBalance(hedge, shown);
         _post(0);
 
         bool active = _tryToActivate(margin);
-        assertEq(active, margin != 0 && shown >= margin);
+        assertEq(active, margin != 0 && shown == margin);
         assertEq(vault.coreFunded(), active);
         assertEq(vault.coreMargin(), active ? shown : 0);
         assertEq(vault.totalAssets(), LP_DEPOSIT);
     }
 
-    /// To the unit: what the gateway shows is enough, one more isn't.
+    /// To the unit: neither one more than the gateway shows nor one less.
     function test_activateCore_needsEveryUnitOfTheMargin() public {
         _post(0);
         assertFalse(_tryToActivate(CORE_MARGIN + 1));
+        assertFalse(_tryToActivate(CORE_MARGIN - 1));
         assertTrue(_tryToActivate(CORE_MARGIN));
     }
 
@@ -125,14 +127,40 @@ contract ActivationSharePriceTest is RemoteBase {
 
     // ─── margin the gateway still shows ───────────────────────────────────
 
-    /// The other way round: the operator takes margin out and activates before the relayer's next heartbeat. The vault
-    /// books what is no longer there, and the LPs pay for it.
-    function test_activateCore_booksMarginThatIsGone() public {
+    /// The other way round: margin leaves the account, and the operator activates before the relayer's next heartbeat. The
+    /// vault used to book what was no longer there, and the LPs paid for it with their own USDC.
+    function testFuzz_activateCore_booksNoMarginThatIsGone(uint64 before, uint64 gone) public {
+        before = uint64(bound(before, 2, 1000 * CORE_MARGIN));
+        gone = uint64(bound(gone, 1, before - 1));
+        core.forceDexBalance(hedge, before);
         _post(0);
-        core.forceDexBalance(hedge, CORE_MARGIN / 2);
-        assertTrue(_tryToActivate(CORE_MARGIN / 2));
+        core.forceDexBalance(hedge, before - gone);
+        assertFalse(_tryToActivate(before - gone), "on a snapshot from before it left");
+
         _post(0);
-        assertEq(_worth(lp), LP_DEPOSIT - CORE_MARGIN / 2, "the LP pays for what the operator took out");
+        assertTrue(_tryToActivate(before - gone), "once it shows");
+        _post(0);
+        assertEq(vault.coreMargin(), before - gone);
+        assertEq(_worth(lp), LP_DEPOSIT, "the LP doesn't pay for it");
+    }
+
+    /// Closing an old short costs a little, and that is margin gone too.
+    function testFuzz_activateCore_waitsForAnOldShortToShowClosed(uint256 closePx) public {
+        uint256 grid = 10 ** SZ_DEC;
+        closePx = bound(closePx, CRASH_PX * 95 / 100 / grid, CRASH_PX * 105 / 100 / grid) * grid;
+        _setPrice(CRASH_PX);
+        core.forcePosition(hedge, -_coreUnits(SEIZE), uint64(Units.value(SEIZE, CRASH_PX)));
+        _post(0);
+        core.forcePosition(hedge, 0, 0); // closed by hand, at a price of its own
+        uint64 left = uint64(CORE_MARGIN + Units.value(SEIZE, CRASH_PX) - Units.value(SEIZE, closePx));
+        core.forceDexBalance(hedge, left);
+
+        assertEq(_tryToActivate(left), left == CORE_MARGIN, "only if closing it cost nothing");
+        _post(0);
+        if (!vault.coreFunded()) assertTrue(_tryToActivate(left));
+        _post(0);
+        assertEq(_worth(lp), LP_DEPOSIT);
+        assertEq(vault.hedgeGain(), 0);
     }
 
     // ─── the attack in the report ─────────────────────────────────────────
