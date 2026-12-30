@@ -61,6 +61,15 @@ Came up with audit finding 09 (two sales leave a short twice the allowed drift).
 - **Checked:** reproduced in an API unit test on 2026-12-30.
 - **To do:** when a `HedgeSent` arrives after the last operation is confirmed, give it its own operation or add it to the last one. Start with a failing test in `operations.test.ts`.
 
+## The operations list waits for an order that was never sent
+
+Came up with audit finding 28 (the vault cannot sell stock after HyperCore shrinks the short). Display only, no funds at risk.
+
+- **Problem:** stock that has lost its short is sold without a buy-back. The operation for such a sale has no order, and nothing ever confirms it by itself, so its card says "Waiting for HyperCore to confirm the order…" until some later order is confirmed.
+- **Cause:** [`OperationCard`](packages/web/src/components/OperationCard.tsx#L199) shows that line for every operation that isn't confirmed. It doesn't look at whether an order was sent.
+- **Not checked:** read from the code only, not seen on a page.
+- **To do:** when an unwind has no `orders`, say that there was nothing to buy back.
+
 ## With Chainlink CRE on, a late report can still send the short twice
 
 Came up with audit finding 10 (the gateway settles an order against an old position). That fix didn't cause it: the old gateway does the same. Unlike most other entries, the fix belongs in the contracts. It can't happen while CRE is off, as on the live stack. Fix it before turning CRE on.
@@ -174,19 +183,10 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 - **The two go together:** the keeper now sends `queueOwed` to the risk engine, which refuses a request without it. With a new risk engine and an old keeper, the keeper does nothing at all, not even `syncHedge`.
 - **Checked:** on a local stack on 2026-12-30, the old keeper on the new vault sold stock once, then had 86 liquidations refused in 90 seconds, and the queued LP wasn't paid. With the new keeper the LP was paid after 16 seconds.
 - **Finding 17 needs the new keeper too:** after a margin top-up, only the keeper's next sync sends a short that HyperCore closed. The old keeper never sends that sync. On a local stack on 2026-12-30 it left the stock without a short and deposits open until the run ended. With the new keeper the short was sent within 5 seconds. If it happens, anyone can call `syncHedge()` on the vault.
+- **Finding 28 needs the new keeper too:** after HyperCore closed the short, the old keeper waits for an offer there before it sells, though that sale buys nothing back. On a local stack on 2026-12-31 with nobody offering, it held all the stock until the run ended. The new keeper sold everything within 60 seconds.
 - **The running keeper can also stop for good:** after three failed sends in a row its breaker opens and never tries again. That is fixed with finding 22, and the rebuild brings it. Until then, restart the keeper when its `/health` endpoint says `breaker-open`.
 - **Start the relayer first:** without a fresh snapshot on the gateway, the vault's margin views revert and the keeper stops at its startup check. `base-stack.sh sepolia live` waits for the relayer, and in docker the keeper restarts until the first snapshot is there.
 - **To do with the redeploy:** update both before the new vault goes live, or together with it. They work with the old vault too. `pnpm base:up` rebuilds the image they share. On the VPS, add `--build` to the command in [`docker-compose.vps.yml`](docker-compose.vps.yml#L3), or the old image keeps running.
-
-## Stock without a short can't be sold until finding 28 is fixed
-
-Came up with audit finding 17 (`syncHedge` clears the margin pause by itself). It belongs in the contracts: the open finding 28. Finding 22 is fixed: `marginShortfall` counts stock without a short, so the alert below says the right amount and the keeper doesn't sync for nothing.
-
-- **Problem:** when HyperCore closes the short for lack of margin and the account can't carry a new one, the vault now stays paused with nothing in flight. Selling the stock would be the way out, but `unwindStep` and the hook refuse it. The only way out today is more margin.
-- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L703) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L212) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
-- **For 28:** make both checks one-sided, `if (gap > int64(room)) revert HedgeDrift();` in the vault and the same in the hook. Five tests expect the old rule and have to change: `test_unwind_neverSellsStockTheShortDoesNotCover`, two in `UnwindDrift.t.sol` and two in `HookFillDrift.t.sol`.
-- **Checked:** in a Foundry fuzz test on 2026-12-31 with this change on top of 22, the keeper's rule sold all the bare stock, one step per tick, and the vault opened again.
-- **Until then:** top up with `scripts/base-stack.sh <net> margin <usdc>`. The bots' low-margin alert says how much is missing. Send at least that: with less, the vault may still send the short, but it stays paused.
 
 ## `marginTarget` is a little low while the short is over the stock
 
@@ -211,7 +211,7 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 
 Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything now.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 91 left with the fixes up to 27, measured on 2026-12-31. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them. On its own, 28 gave 18 back.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 109 left with the fixes up to 28, measured on 2026-12-31. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them.
 - **To do when a fix doesn't fit:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
 
@@ -274,6 +274,23 @@ Came up with audit finding 24 (the hook ask sits below the buy-back price cap). 
 - **To do with the redeploy:** set `hedgeCapBps` to 50 (from [`defaultRisk`](contracts/script/DeployHelpers.sol#L39), which [`RemoteActors.s.sol`](contracts/script/RemoteActors.s.sol#L45) sets again) and `spreadOpenBps` to 80 (`setSettings` on the hook); `spreadClosedBps` can stay at 100. The hook then sells at 0.80% while the market is open and covers the fee.
 - **Not lower than 50 with the demo's market maker:** it quotes 30 bps from the oracle (`MM_SPREAD_BPS`) and leaves a quote alone until it is 15 bps off. The limit also applies to the short after a liquidation: with too few bids that close to the oracle, less of it fills, and the market feed lowers the liquidation cap. Watch the first liquidation after the change.
 
+## Choose how fast stock without a short is sold
+
+Came up with audit finding 28 (the vault cannot sell stock after HyperCore shrinks the short). That is fixed: such stock can be sold now. What is left is a setting. It doesn't matter for the demo's amounts, but it does for bigger ones.
+
+- **Today:** stock without a short is sold like any other, at most one `maxUnhedged` per cooldown. Until it is gone or has a short again, the LPs carry its price.
+- **How long that takes,** worked out from the settings, for a liquidation at the default cap of 50,000 USDC (about 230 NVDA):
+
+  | Settings | Market open | After the bell |
+  | --- | --- | --- |
+  | [`defaultRisk`](contracts/script/DeployHelpers.sol#L31): 2 NVDA every 10 s, or 300 s after the bell | 20 minutes | almost 10 hours |
+  | The same with `cooldownClosedSec` at 60 | 20 minutes | 2 hours |
+
+  [`RemoteActors.s.sol`](contracts/script/RemoteActors.s.sol#L45) sets 0.5 NVDA every 10 or 30 seconds. The demo's 200 USDC deposit buys less than 1 NVDA, which is sold in about a minute.
+- **Faster for now:** more margin. With enough for the short, the next `syncHedge` sends it, and the LPs no longer carry the price (`scripts/base-stack.sh <net> margin <usdc>`).
+- **To do before the vault holds bigger amounts:** lower `cooldownClosedSec` (`RiskParams.setParams`, by the owner, at any time). It paces every sale after the bell, so check that the pool gets refilled as fast: each step may move its price by `maxImpactBps`.
+- **If that isn't enough:** let [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L704) sell all the stock that has no short in one step. The chunk is small so that the short is never far over the stock before its buy-back lands, and this stock needs no buy-back. `maxImpactBps` still limits the step. Leave the hook at one `maxUnhedged` per snapshot: its price is public before it changes.
+
 ## "How it works" shows a lower ask than the new hook's
 
 Came up with audit finding 24 (the hook ask sits below the buy-back price cap). Display only, no funds at risk.
@@ -286,7 +303,7 @@ Came up with audit finding 24 (the hook ask sits below the buy-back price cap). 
 Applies to every finding, not just 19. Nothing to fix in the code.
 
 - **Problem:** the vault, the hook, the gateway and `RiskParams` on Base Sepolia can't be upgraded, so they keep the audit's bugs whatever is merged. Sending the relayer ETH gets the live stack running again, but on the old contracts. It is fine for a testnet demo; don't put real money in.
-- **When:** redeploy once, after the audit is done. Finding 28 still changes the vault and the hook, so an earlier redeploy would have to be repeated.
+- **When:** redeploy once, after the audit's fixes are merged, up to finding 28. An earlier redeploy would have to be repeated.
 - **From where:** the top branch of the stack, or after merging all of its pull requests. `main` and `improve-contract` don't have the fixes yet.
 - **Before the new contracts, or together with them:** the new relayer, keeper and risk engine, and ETH for the relayer. The new stack uses the same relayer account unless `BASE_RELAYER_PRIVATE_KEY` changes. The other entries that mention the redeploy have the details.
 - **Until the new relayer runs:** don't use `to-xyz` or `from-xyz` while LPs have money in the vault. The old relayer can miss USDC on its way between the two balances, and the share price is off by as much until its next snapshot.
