@@ -15,6 +15,8 @@ contract RiskParamsTest is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         risk = new RiskParams(owner, forwarder, DeployHelpers.defaultRisk());
+        vm.prank(owner);
+        risk.setMaxReportAge(300); // the feed is off until the owner turns it on; the report tests need it
     }
 
     function test_get_returnsWhatWasSet() public view {

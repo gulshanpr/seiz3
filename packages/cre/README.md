@@ -36,7 +36,8 @@ What reads it:
 
 `RiskParams` ([contracts/src/RiskParams.sol](../../contracts/src/RiskParams.sol)) is the receiver, built on Chainlink's `ReceiverTemplate`:
 
-- The report takes over from the owner's values at the first one.
+- The feed is off when deployed: the owner turns it on with `setMaxReportAge` (`cre-on`), after setting the forwarder.
+- The report takes over from the owner's values at the first one. It counts only while the forwarder that delivered it is still trusted.
 - A report older than `maxReportAge` (300 s, five cron runs) fails closed: `maxLiquidation` 0 and after-hours pricing.
 - Reports must arrive in observation order, and no more than 60 s ahead of the block.
 - `setMaxReportAge(0)` turns the feed off; the owner's `setMarketOpen` and caps apply again.
@@ -77,6 +78,7 @@ With the CRE CLI against Base Sepolia, from the repo root. `CRE_PRIVATE_KEY` in 
 
 ```bash
 scripts/base-stack.sh sepolia cre                 # dry run
+scripts/base-stack.sh fork cre-on                 # RiskParams' feed is off when deployed
 scripts/base-stack.sh fork cre --broadcast        # both reports land on a fork: RiskParams + the gateway
 scripts/base-stack.sh fork cre-loop               # a report every minute, as a DON would
 scripts/base-stack.sh sepolia cre-off             # nothing will report: the owner's values apply again (cre-on to undo)

@@ -53,6 +53,25 @@ Came up with audit finding 10 (the gateway settles an order against an old posit
 - **To do:** in `_post`, ignore a CRE report unless its time is at least a few seconds after the last acknowledgement (`executedAt`). A trial with 10 seconds stopped both cases, and the other contract tests still passed. The margin has to be larger than the clocks can differ, so measure that first. Letting only the relayer's snapshots settle orders is not enough: it misses the report that lands after the sync. Check that the margin also covers the audit's lead "A DON snapshot can mix one node's time with another node's position". Start with a failing test for both cases.
 - **Until then:** keep CRE off for the gateway (`scripts/base-stack.sh sepolia cre-forwarder off`).
 
+## With Chainlink CRE on, any workflow can report until ours is pinned
+
+Came up with audit finding 18 (RiskParams accepts market reports from any caller of the forwarder), and is a lead in the audit report ("The production forwarder path pins no workflow"). It can't happen while CRE is off, as on the live stack. Fix it before turning CRE on.
+
+- **Problem:** Chainlink's production forwarder checks that a report is signed, not whose workflow it comes from. Without a pinned workflow, somebody else's could stop every liquidation through RiskParams, or set the vault's share price through the gateway.
+- **Cause:** nothing in the repository calls `setExpectedWorkflowId` or `setExpectedAuthor`. [`DeployRemote`](contracts/script/DeployRemote.s.sol#L75) with `CRE_PRODUCTION=true` trusts the forwarder and stops there, and [`cre-on`](scripts/base-stack.sh#L761) doesn't check for a pin.
+- **Not checked:** who can deploy a workflow that writes to our contracts. Chainlink's guide for consumer contracts tells you to pin the workflow id either way.
+- **To do:** pin the workflow id on both contracts when the production forwarder is set, and have `cre-on` refuse that forwarder without a pin. The gateway takes reports as soon as it trusts a forwarder, so for it the pin has to come first.
+- **Until then:** keep CRE off (`scripts/base-stack.sh sepolia cre-forwarder off`).
+
+## With the market feed on, nobody updates the owner's cap and market flag
+
+Came up with audit finding 18. It can't happen while the feed is off, as on the live stack.
+
+- **Problem:** RiskParams uses the owner's values until a report counts: before the first one, and after the forwarder was replaced. The market bot stands by all that time, so the cap and the flag can be out of date. The API meanwhile calls the feed fresh or stale by the last report's age, even if that report no longer counts.
+- **Cause:** the [market bot](packages/bots/src/marketFeed.ts#L93) and the API's [`freshnessOf`](packages/api/src/collector.ts#L281) only look at `maxReportAge` and `lastReport()`. Neither says whether a report counts.
+- **To do:** give RiskParams a view that does, and use it in both: the bot stands by only while a report counts.
+- **Until then:** replace a forwarder with the feed off (`cre-off`), and turn it on once the new one is ready to report.
+
 ## Seeding a pool stops the pool bot until it is restarted
 
 Came up with audit finding 11 (the seed script trusts an existing pool price). That fix didn't cause it: the old script does the same.

@@ -756,12 +756,24 @@ cre_feed() {
       "$cli" workflow simulate base-feed --target "$target" --non-interactive --trigger-index 0 "$@")
 }
 
-# cre-off: RiskParams ignores the feed and the owner's values apply; cre-on [age]: back on (default 300 s)
+# cre-off: RiskParams ignores the feed and the owner's values apply; cre-on [age]: on (default 300 s). A deploy leaves it
+# off, on every network
 cre_age() {
-  if [[ $1 != 0 ]] && [[ $(lower "$(call "$(json "$DEP_JSON" riskParams)" "getForwarderAddress()(address)")") == "$CRE_OFF" ]]; then
-    echo "RiskParams trusts no forwarder (cre-forwarder), so no report could land and the feed would go stale:" \
-      "no liquidations after ${1}s. Left off." >&2
-    exit 1
+  if [[ $1 != 0 ]]; then
+    case $(lower "$(call "$(json "$DEP_JSON" riskParams)" "getForwarderAddress()(address)")") in
+      "$CRE_OFF")
+        echo "RiskParams trusts no forwarder (cre-forwarder), so no report could land and the feed would go stale:" \
+          "no liquidations after ${1}s. Left off." >&2
+        exit 1
+        ;;
+      "$SIM_FORWARDER")
+        if [[ $NET != fork ]]; then
+          echo "RiskParams trusts Chainlink's simulation forwarder, which checks no signature: with the feed on, anyone" \
+            "could stop every liquidation (cre-forwarder off). Left off." >&2
+          exit 1
+        fi
+        ;;
+    esac
   fi
   send "$(json "$DEP_JSON" riskParams)" "setMaxReportAge(uint32)" "$1"
   echo "RiskParams maxReportAge=$(call "$(json "$DEP_JSON" riskParams)" "maxReportAge()(uint32)")s," \
@@ -769,7 +781,8 @@ cre_age() {
 }
 
 # cre-forwarder: the forwarder RiskParams and the gateway take CRE reports from. cre-forwarder off: none (CRE_OFF), as
-# a stack needs while CRE is off; never address(0), which ReceiverTemplate reads as "anyone".
+# a stack needs while CRE is off; never address(0), which ReceiverTemplate reads as "anyone". It turns the feed off too:
+# with no more reports, a feed left on goes stale and stops every liquidation, and the market bot stands by.
 cre_forwarder() {
   local risk gateway
   risk=$(json "$DEP_JSON" riskParams)
@@ -777,6 +790,7 @@ cre_forwarder() {
   case ${1:-} in
     "") ;;
     off)
+      [[ $(call "$risk" "maxReportAge()(uint32)") == 0 ]] || send "$risk" "setMaxReportAge(uint32)" 0
       send "$risk" "setForwarderAddress(address)" "$CRE_OFF"
       send "$gateway" "setForwarderAddress(address)" "$CRE_OFF"
       ;;
