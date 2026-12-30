@@ -198,3 +198,12 @@ Came up with audit finding 19 too. Demo only, and rare with the new relayer.
 
 - **Problem:** when the hook offers nothing, the bots' buyer [pushes the pool up to the ask](packages/bots/src/evmBots.ts#L168) first. That used to mean the pool was too low. It can now also mean the snapshot is too old, and then the push costs gas and pool fees for nothing.
 - **To do:** skip the round when the gateway's last snapshot is older than the hook's `maxFillAge()`. Hooks deployed before this fix don't have it, so change it together with the redeploy.
+
+## The audit fixes aren't live until the redeploy
+
+Applies to every finding, not just 19. Nothing to fix in the code.
+
+- **Problem:** the vault, the hook, the gateway and `RiskParams` on Base Sepolia can't be upgraded, so they keep the audit's bugs whatever is merged. Sending the relayer ETH gets the live stack running again, but on the old contracts. It is fine for a testnet demo; don't put real money in.
+- **When:** redeploy once, after the audit is done. Findings 22 and 28 still change the vault, and 28 the hook too, so an earlier redeploy would have to be repeated.
+- **From where:** the top branch of the stack, or after merging all of its pull requests. `main` and `improve-contract` don't have the fixes yet.
+- **Before the new contracts, or together with them:** the new relayer, keeper and risk engine, and ETH for the relayer. The new stack uses the same relayer account unless `BASE_RELAYER_PRIVATE_KEY` changes. The other entries that mention the redeploy have the details.
