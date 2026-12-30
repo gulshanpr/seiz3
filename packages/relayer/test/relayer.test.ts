@@ -5,6 +5,7 @@ import { Relayer } from "../src/relayer.js";
 import type { CoreState, GatewayOrder, HyperCoreBackend, PlaceResult } from "../src/types.js";
 
 const GATEWAY = "0x00000000000000000000000000000000000000aa" as const;
+const VAULT = "0x00000000000000000000000000000000000000bb" as const;
 
 /** A gateway in memory: orders, acks and the last snapshot, as HyperCoreGateway keeps them. */
 class FakeGateway {
@@ -13,6 +14,8 @@ class FakeGateway {
   observedAt = 0n;
   orders = new Map<bigint, Omit<GatewayOrder, "nonce">>();
   relays: { observedAt: bigint; executedNonce: bigint }[] = [];
+  inventory = 0n; // the vault's stock, not the gateway's
+  inventoryReads = 0;
 
   add(o: Partial<Omit<GatewayOrder, "nonce">> = {}) {
     this.actionCount += 1n;
@@ -31,7 +34,12 @@ class FakeGateway {
 
   client(): PublicClient {
     return {
-      readContract: async ({ functionName, args }: { functionName: string; args: bigint[] }) => {
+      readContract: async ({ address, functionName, args }: { address: string; functionName: string; args: bigint[] }) => {
+        if (address === VAULT && functionName === "inventory") {
+          this.inventoryReads += 1;
+          return this.inventory;
+        }
+        if (address !== GATEWAY) throw new Error(`${functionName} on ${address}`);
         if (functionName === "actionCount") return this.actionCount;
         if (functionName === "executedNonce") return this.executedNonce;
         if (functionName === "orders") return this.orders.get(args[0]!);
@@ -88,7 +96,7 @@ class FakeBackend implements HyperCoreBackend {
   }
 }
 
-function setup(heartbeatMs = 10_000) {
+function setup(heartbeatMs = 10_000, stockHeartbeatMs = 10_000) {
   const gateway = new FakeGateway();
   const backend = new FakeBackend();
   let now = 0;
@@ -98,7 +106,7 @@ function setup(heartbeatMs = 10_000) {
     gateway.wallet(),
     GATEWAY,
     backend,
-    { heartbeatMs, settleDelayMs: 0, now: () => now, sleep: async () => {} },
+    { vault: VAULT, heartbeatMs, stockHeartbeatMs, settleDelayMs: 0, now: () => now, sleep: async () => {} },
     (event) => logs.push(event),
   );
   return { gateway, backend, relayer, advance: (ms: number) => (now += ms), logs };
@@ -170,5 +178,45 @@ describe("Relayer", () => {
     expect(await relayer.tick()).toBe("heartbeat");
     expect(gateway.relays).toHaveLength(2);
     expect(gateway.relays.every((r) => r.executedNonce === 0n)).toBe(true);
+  });
+
+  /** When the relayer posts, ticking once a second for `seconds`. */
+  async function postTimes({ relayer, advance }: ReturnType<typeof setup>, seconds: number): Promise<number[]> {
+    const at: number[] = [];
+    for (let s = 0; s <= seconds; s++) {
+      if ((await relayer.tick()) === "heartbeat") at.push(s);
+      advance(1_000);
+    }
+    return at;
+  }
+
+  // the hook sells the vault's stock only at a price at most `maxFillAge` (15 s) old
+  it("heartbeats faster while the vault holds stock", async () => {
+    const s = setup(30_000, 10_000);
+    s.gateway.inventory = 1n;
+    expect(await postTimes(s, 60)).toEqual([0, 10, 20, 30, 40, 50, 60]);
+  });
+
+  it("saves the gas while there is nothing to sell", async () => {
+    expect(await postTimes(setup(30_000, 10_000), 60)).toEqual([0, 30, 60]);
+  });
+
+  it("speeds up as soon as a liquidation brings stock, and slows down once it is sold", async () => {
+    const s = setup(30_000, 10_000);
+    await postTimes(s, 11); // posted at 0, now at 12 s
+    s.gateway.inventory = 5n;
+    expect(await s.relayer.tick()).toBe("heartbeat");
+    s.advance(10_000);
+    s.gateway.inventory = 0n;
+    expect(await s.relayer.tick()).toBe("idle");
+    s.advance(20_000);
+    expect(await s.relayer.tick()).toBe("heartbeat");
+  });
+
+  it("never slows down a shorter heartbeat, or asks the vault when it posts anyway", async () => {
+    const s = setup(3_000, 10_000);
+    s.gateway.inventory = 1n;
+    expect(await postTimes(s, 9)).toEqual([0, 3, 6, 9]);
+    expect(s.gateway.inventoryReads).toBe(0);
   });
 });

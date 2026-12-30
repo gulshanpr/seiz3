@@ -143,7 +143,7 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 Came up with audit finding 17 (`syncHedge` clears the margin pause by itself). It belongs in the contracts: the open findings 28 and 22. What is below is what they have to keep of 17's fix.
 
 - **Problem:** when HyperCore closes the short for lack of margin and the account can't carry a new one, the vault now stays paused with nothing in flight. Selling the stock would be the way out, but `unwindStep` and the hook refuse it. The only way out today is more margin.
-- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L692) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L182) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
+- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L692) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L203) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
 - **For 28:** make both checks one-sided, `if (gap > int64(room)) revert HedgeDrift();` in the vault and the same in the hook. Five tests expect the old rule and have to change: `test_unwind_neverSellsStockTheShortDoesNotCover`, two in `UnwindDrift.t.sol` and two in `HookFillDrift.t.sol`.
 - **For 22:** the report's diff takes the shortfall from the short alone. For stock without a short that is 0, and the keeper [syncs a paused vault with no shortfall](packages/keeper/src/riskCalc.ts#L450), so it would send a useless sync on every tick until its breaker opens. Take the larger of the short and the stock in [`marginShortfall`](contracts/src/remote/Seiz3VaultRemote.sol#L504).
 - **Checked:** in a Foundry test on 2026-12-30 with both changes on top of 17, `unwindStep` sold all 40 NVDA in 20 steps without an order to HyperCore, and the vault opened again. With the report's diff for 22 the shortfall was 0 instead of 10,177 USDC. Both changes together leave 55 bytes of the vault.
@@ -167,3 +167,43 @@ Came up with audit finding 14. This one belongs in the contracts. It doesn't blo
 - **To do when a fix doesn't fit:** remove the five functions that only revert with [`NoBridge`](contracts/src/remote/Seiz3VaultRemote.sol#L134) (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`), three of them also from [`ISeiz3Vault`](contracts/src/interfaces/ISeiz3Vault.sol). Only `test_marginMoves_haveNoBridge` calls them. That leaves 311 bytes instead of 81.
 - **If that isn't enough:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
+
+## A price jump within the hook's 15 seconds still goes to the buyer
+
+Came up with audit finding 19 (the hook sells at a price up to 120 seconds old). The fix stops sales at an older price; this is what it leaves open.
+
+- **Problem:** the hook sells on a snapshot of up to 15 seconds (`maxFillAge`). If HyperCore's price rises by more than the spread (0.10% while the market is open) in that time, a buyer can still buy under it. The most it can take is one fill per snapshot, 2 NVDA with the default `maxUnhedged`: a jump of 1% costs the vault about $4.
+- **To do:** let the [relayer](packages/relayer/src/relayer.ts#L71) also post as soon as the oracle has moved by about half the open spread while the vault holds stock. Use HyperCore's websocket for the price: a snapshot counts about 24 towards the 1,200 a minute that one IP address may request, so asking every second is too much.
+- **Until then:** a wider `spreadOpenBps` (`setSettings` on the hook) covers bigger moves, at a worse price for every buyer.
+
+## The new hook needs the new relayer
+
+Came up with audit finding 19 too. The code is done; this is about the redeploy.
+
+- **Problem:** the hook sells only at a price of at most 15 seconds, and the relayer that ran until now posts every 30 (`HEARTBEAT_MS=30000` in `.env.local`, to save gas). With that relayer the new hook is closed about half the time and buyers get the curve. No funds at risk.
+- **Checked:** the live gateway's snapshots over two separate hours in December 2026: one every 31 seconds, 1 second old when it lands (2 at most). A limit of 15 seconds is closed 52% of that time.
+- **To do with the redeploy:** update the relayer before the new hook goes live, or together with it. It works with the old contracts too. `HEARTBEAT_MS` can stay at 30000: the new relayer posts every 10 seconds by itself while the vault holds stock.
+
+## The live relayer has run out of gas
+
+Found while checking finding 19 on 2026-12-31. Nothing to fix in the code.
+
+- **Problem:** the last snapshot on Base Sepolia is from 2026-12-26 19:02 UTC. The relayer's account `0x6011da83A1E548ea07bf842c85F4dAFe607F40cB` holds 0.0000003 ETH, about one snapshot's worth. Until it posts again, the live vault takes no liquidations, deposits or withdrawals.
+- **To do:** send it Base Sepolia ETH. A snapshot costs about 0.00000027 ETH, so a day takes 0.00075 ETH at one every 31 seconds, and 0.0021 ETH if the vault holds stock all day. 0.05 ETH lasts at least three weeks at that gas price.
+- **Then check:** `scripts/base-stack.sh sepolia status` shows the snapshot's age. If it stays old, the relayer itself is down too: restart it.
+
+## The demo buyer moves the pool when the hook has nothing to sell
+
+Came up with audit finding 19 too. Demo only, and rare with the new relayer.
+
+- **Problem:** when the hook offers nothing, the bots' buyer [pushes the pool up to the ask](packages/bots/src/evmBots.ts#L168) first. That used to mean the pool was too low. It can now also mean the snapshot is too old, and then the push costs gas and pool fees for nothing.
+- **To do:** skip the round when the gateway's last snapshot is older than the hook's `maxFillAge()`. Hooks deployed before this fix don't have it, so change it together with the redeploy.
+
+## The audit fixes aren't live until the redeploy
+
+Applies to every finding, not just 19. Nothing to fix in the code.
+
+- **Problem:** the vault, the hook, the gateway and `RiskParams` on Base Sepolia can't be upgraded, so they keep the audit's bugs whatever is merged. Sending the relayer ETH gets the live stack running again, but on the old contracts. It is fine for a testnet demo; don't put real money in.
+- **When:** redeploy once, after the audit is done. Findings 22 and 28 still change the vault, and 28 the hook too, so an earlier redeploy would have to be repeated.
+- **From where:** the top branch of the stack, or after merging all of its pull requests. `main` and `improve-contract` don't have the fixes yet.
+- **Before the new contracts, or together with them:** the new relayer, keeper and risk engine, and ETH for the relayer. The new stack uses the same relayer account unless `BASE_RELAYER_PRIVATE_KEY` changes. The other entries that mention the redeploy have the details.

@@ -46,6 +46,9 @@ uint160 constant SEIZ3_HOOK_FLAGS =
 ///      a rest that is: HyperCore would reject the buy-back. A fill sets the vault's pending hedge, so the next one
 ///      waits for `syncHedge`. The hook only sells at its ask when the pool's own price is at or above it, so a buyer
 ///      never pays more than the curve's current price. It holds no tokens between swaps.
+///      The ask is only as good as the snapshot it comes from: HyperCore's price is public, so whoever sees it rise
+///      past the ask first buys under it. The hook stops selling once the snapshot is over `maxFillAge` old; the spread
+///      has to cover what the price can do in that time.
 contract Seiz3HookRemote is IHooks, Ownable {
     using PoolIdLibrary for PoolKey;
     using StateLibrary for IPoolManager;
@@ -81,10 +84,16 @@ contract Seiz3HookRemote is IHooks, Ownable {
     uint32 public perpIndex;
     uint8 public szDecimals;
 
+    /// @notice The oldest gateway snapshot, in seconds, the hook sells at. Keep it just over the relayer's heartbeat while
+    ///         the vault holds stock (`STOCK_HEARTBEAT_MS`, 10 s by default): under it, the hook stops selling between two
+    ///         snapshots. It can only be stricter than the gateway's `maxStateAge`, which every read goes by.
+    uint32 public maxFillAge = 15;
+
     Settings internal _s;
 
     event VaultSet(address vault, bytes32 poolId);
     event SettingsSet(Settings s);
+    event MaxFillAgeSet(uint32 age);
     event InventoryFill(address indexed sender, uint256 nvdaxOut, uint256 usdcIn, uint256 ask, bool marketOpen);
 
     error NotPoolManager();
@@ -141,13 +150,20 @@ contract Seiz3HookRemote is IHooks, Ownable {
         _setSettings(s);
     }
 
+    /// @notice Set with the relayer's heartbeat in mind, see `maxFillAge`. 0 leaves only the snapshot's own second.
+    function setMaxFillAge(uint32 age) external onlyOwner {
+        maxFillAge = age;
+        emit MaxFillAgeSet(age);
+    }
+
     function settings() external view returns (Settings memory) {
         return _s;
     }
 
     // ═══ quote ═════════════════════════════════════════════════════════════
 
-    /// @notice What a buyer would get from the vault right now.
+    /// @notice What a buyer would get from the vault right now. Nothing (`capacity` 0) while the snapshot behind `ask` is
+    ///         over `maxFillAge` old; the fee still follows market hours then.
     /// @return capacity NVDAx (18 dec) the hook would sell in one fill; 0 when fills are blocked or the pool
     ///                  trades below the ask. A buyer who asks for less than `MIN_FILL` gets none of it
     /// @return ask      USDC (6 dec) per whole NVDAx the hook sells at: Core oracle × (1 + spread)
@@ -166,7 +182,12 @@ contract Seiz3HookRemote is IHooks, Ownable {
             BPS,
             Math.Rounding.Ceil
         );
-        if (s.fillsEnabled) capacity = _capacity(v, risk.get(), ask);
+        if (s.fillsEnabled && _askIsRecent()) capacity = _capacity(v, risk.get(), ask);
+    }
+
+    /// @dev HyperCore's clock may run a little ahead of the block's (the gateway allows it): that counts as recent.
+    function _askIsRecent() internal view returns (bool) {
+        return block.timestamp <= uint256(gateway.lastSnapshot().observedAt) + maxFillAge;
     }
 
     /// @dev NVDAx the vault can sell at `ask` right now, on the Core size grid. `unwindStep`'s rules, plus the

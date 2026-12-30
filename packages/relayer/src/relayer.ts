@@ -1,12 +1,15 @@
 import type { Address, Hash, PublicClient, WalletClient } from "viem";
-import { hyperCoreGatewayAbi } from "@seiz3/shared/abis";
+import { hyperCoreGatewayAbi, seiz3VaultRemoteAbi } from "@seiz3/shared/abis";
 
 import type { CoreState, GatewayOrder, HyperCoreBackend, PlaceResult } from "./types.js";
 
 export type Log = (event: string, fields?: Record<string, unknown>) => void;
 
 export interface RelayerOptions {
+  readonly vault: Address;
   readonly heartbeatMs: number;
+  /** The heartbeat while the vault holds stock, if that is shorter. */
+  readonly stockHeartbeatMs: number;
   readonly settleDelayMs: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -16,7 +19,8 @@ export interface RelayerOptions {
  * The relayer between HyperCoreGateway (on the vault's chain) and the hedge account on HyperCore:
  *   1. every order the gateway holds past `executedNonce` is placed on HyperCore, once, with the vault's cloid;
  *   2. the account is then read back and posted with `executedNonce = actionCount`, which `syncHedge` waits for;
- *   3. between orders, a snapshot every `heartbeatMs` keeps the gateway's state and oracle fresh.
+ *   3. between orders, a snapshot every `heartbeatMs` keeps the gateway's state and oracle fresh. While the vault holds
+ *      stock it goes out every `stockHeartbeatMs`: the hook sells that stock only at a recent price (`maxFillAge`).
  * Orders come from the gateway's storage, not its logs, so a restart or a rate-limited RPC can't make it miss one.
  */
 export class Relayer {
@@ -62,7 +66,9 @@ export class Relayer {
       await this.post(count);
       return "orders";
     }
-    if (this.now() - this.lastPostMs >= this.opts.heartbeatMs) {
+    const sincePost = this.now() - this.lastPostMs;
+    const { heartbeatMs, stockHeartbeatMs } = this.opts;
+    if (sincePost >= heartbeatMs || (sincePost >= stockHeartbeatMs && (await this.vaultHoldsStock()))) {
       await this.post(executed);
       return "heartbeat";
     }
@@ -89,6 +95,15 @@ export class Relayer {
     this.lastAck = executedNonce;
     this.log("snapshot", snapshotFields(s, executedNonce, hash));
     return hash;
+  }
+
+  private async vaultHoldsStock(): Promise<boolean> {
+    const inventory = await this.client.readContract({
+      address: this.opts.vault,
+      abi: seiz3VaultRemoteAbi,
+      functionName: "inventory",
+    });
+    return inventory > 0n;
   }
 
   private async order(nonce: bigint): Promise<GatewayOrder> {
