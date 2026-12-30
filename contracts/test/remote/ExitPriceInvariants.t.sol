@@ -36,7 +36,7 @@ contract ExitPriceInvariantsTest is RemoteBase {
     bool internal underpaid;
     bool internal movedThePrice; // an exit changed what the shares of `stays` are worth
 
-    function setUp() public override {
+    function setUp() public virtual override {
         super.setUp();
         _addLiquidity(_poolDepth(), 3000, "wide"); // the pool can trade at every price these runs reach
         _deposit(lps[1], LP_DEPOSIT);
@@ -62,7 +62,7 @@ contract ExitPriceInvariantsTest is RemoteBase {
 
     // ─── what LPs do ──────────────────────────────────────────────────────
 
-    function doDeposit(uint256 who, uint256 assets) external {
+    function doDeposit(uint256 who, uint256 assets) external virtual {
         _deposit(lps[who % 2], bound(assets, 1e6, LP_DEPOSIT / 10));
     }
 
