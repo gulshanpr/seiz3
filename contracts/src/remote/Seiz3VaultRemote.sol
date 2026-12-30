@@ -96,7 +96,7 @@ contract Seiz3VaultRemote is
     uint256 public inventory; // NVDAx held as hedged inventory, 18 dec
     int64 public confirmedShort; // last szi read through the gateway (negative = short)
     Pending public pendingHedge; // last order sent but not yet seen, or a run of liquidations' shorts added up
-    bytes32 public hedgeId; // current hedge cycle; cloid = keccak(hedgeId, tries)
+    bytes32 public hedgeId; // current hedge cycle; cloid = keccak(hedgeId, tries), never used twice
     uint256 public hedgeNonce;
     uint256 public marginFloat; // USDC (6 dec) on the xyz perp account, refreshed on sync
     uint8 public pauseFlags;
@@ -395,13 +395,13 @@ contract Seiz3VaultRemote is
             return;
         }
 
-        uint8 tries;
-        if (p.delta == 0) {
-            // drift found while idle (e.g. Core liquidated the short): start a new hedge cycle
-            hedgeId = _newHedgeId();
-            tries = 1;
-        } else {
-            tries = p.tries == type(uint8).max ? p.tries : p.tries + 1;
+        // At 0 nothing was in flight: this is drift (e.g. Core liquidated the short), so a new hedge cycle starts. At its
+        // maximum the count stays, so that liquidations keep waiting for this order, and each retry takes its id from a
+        // new cycle: the relayer never places an id twice.
+        uint8 tries = p.tries;
+        if (tries == 0 || tries == type(uint8).max) hedgeId = _newHedgeId();
+        unchecked {
+            if (tries != type(uint8).max) ++tries;
         }
         _sendHedge(gap, corePx, tries, r);
     }
