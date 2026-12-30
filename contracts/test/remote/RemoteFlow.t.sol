@@ -203,7 +203,9 @@ contract RemoteFlowTest is RemoteBase {
         assertApproxEqRel(vault.totalAssets(), valueBefore, 0.01e18);
     }
 
-    function test_unwind_neverSellsStockTheShortDoesNotCover() public {
+    /// @dev Selling is safe with the short too small, and a sync tops it up to what is left (audit finding 28,
+    ///      BareStockSale.t.sol).
+    function test_unwind_sellsStockTheShortDoesNotCover() public {
         _takeAndHedge();
         _alignPool(CRASH_PX);
         vm.prank(owner);
@@ -212,15 +214,18 @@ contract RemoteFlowTest is RemoteBase {
         _post(gateway.executedNonce());
 
         vm.warp(block.timestamp + 10);
-        vm.expectRevert(ISeiz3Vault.HedgeDrift.selector);
         vault.unwindStep();
+        (int64 delta,) = _pending();
+        assertEq(delta, 0, "nothing to buy back");
+        int64 left = _coreUnits(vault.inventory());
+        assertEq(left, 38_000, "a full chunk");
 
         _sync(); // drift found while idle: a new hedge cycle tops the short back up
-        (int64 delta,) = _pending();
-        assertEq(delta, -10_000);
+        (delta,) = _pending();
+        assertEq(delta, 30_000 - left);
         _relay();
         _sync();
-        assertEq(vault.confirmedShort(), -40_000);
+        assertEq(vault.confirmedShort(), -left);
     }
 
     // ─── fail closed ──────────────────────────────────────────────────────

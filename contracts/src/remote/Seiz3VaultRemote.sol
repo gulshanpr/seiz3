@@ -420,7 +420,7 @@ contract Seiz3VaultRemote is
 
     // ═══ unwind ════════════════════════════════════════════════════════════
 
-    /// @notice Sell one chunk of NVDAx into v4 and queue a reduce-only buy of the short it no longer needs.
+    /// @notice Sell one chunk of NVDAx into v4 and queue a reduce-only buy of the short it no longer needs, if any.
     /// @dev Until that buy lands, the short is over the stock by the chunk plus whatever HyperCore left unfilled of
     ///      earlier buys. The chunk is sized to keep the two together within `maxUnhedged`. If that leaves nothing to
     ///      sell, the step only buys the short back: `syncHedge` calls such a gap hedged and would leave it.
@@ -459,8 +459,8 @@ contract Seiz3VaultRemote is
 
     /// @notice The pool's hook sold `sold` NVDAx to a buyer at its ask (`Seiz3HookRemote.beforeSwap`) and has paid
     ///         `usdcIn` USDC to the vault. Send the stock to the PoolManager and queue the matching reduce-only buy.
-    /// @dev The same rules as `unwindStep` except the cooldown, and the short must still be within `maxUnhedged` of the
-    ///      stock once this sale is out. The hook checks them first; they are re-checked here because the stock is ours.
+    /// @dev The same rules as `unwindStep` except the cooldown, and the short must be at most `maxUnhedged` over the stock
+    ///      once this sale is out. The hook checks them first; they are re-checked here because the stock is ours.
     ///      Only the hook named in `poolKey` may call it, and only at or above the Core oracle price.
     ///      The cooldown paces the vault's own sells into the pool. A fill neither waits for it nor restarts it: if it
     ///      did, a buyer of one size unit every few minutes would keep `unwindStep` from ever running.
@@ -699,13 +699,13 @@ contract Seiz3VaultRemote is
     }
 
     /// @dev The short on Core, and the most NVDAx that can be sold before the short is more than `maxUnhedged` over the
-    ///      stock. 0 when it is at that limit already.
+    ///      stock. 0 when it is at that limit already. A short that is too small doesn't stop a sale: selling brings the
+    ///      two closer, and once HyperCore has closed the short for lack of margin it is the only way out of the stock.
     function _saleLimit(uint256 inv, RiskParams.Params memory r) internal view returns (int64 actual, uint256 most) {
         actual = _shortOnCore();
         int64 gap = _target() - actual; // > 0: over the stock, e.g. by what HyperCore didn't fill of a buy-back
         uint64 room = r.maxUnhedged;
-        // never sell stock the short doesn't cover: the confirmed hedge must still be in place on Core
-        if (_abs(gap) > room) revert HedgeDrift();
+        if (gap > int64(room)) revert HedgeDrift();
         if (gap > 0) room -= uint64(gap);
         most = Math.min(inv, Units.fromCoreSize(room, szDecimals));
     }
