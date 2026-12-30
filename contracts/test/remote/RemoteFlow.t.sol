@@ -292,22 +292,7 @@ contract RemoteFlowTest is RemoteBase {
         assertEq(vault.confirmedShort(), -40_000);
     }
 
-    // ─── what this chain can't do ─────────────────────────────────────────
-
-    function test_marginMoves_haveNoBridge() public {
-        vm.startPrank(owner);
-        vm.expectRevert(Seiz3VaultRemote.NoBridge.selector);
-        vault.topUpMargin(1e6);
-        vm.expectRevert(Seiz3VaultRemote.NoBridge.selector);
-        vault.withdrawMargin(1e6);
-        vm.expectRevert(Seiz3VaultRemote.NoBridge.selector);
-        vault.sweepSpotToDex();
-        vm.expectRevert(Seiz3VaultRemote.NoBridge.selector);
-        vault.addApiWallet(address(1), "x");
-        vm.expectRevert(Seiz3VaultRemote.NoBridge.selector);
-        vault.setMarginDepositDex(DEX);
-        vm.stopPrank();
-    }
+    // ─── activation ───────────────────────────────────────────────────────
 
     function test_activateCore_needsTheHedgeAccountOnHyperCore() public {
         HyperCoreGateway g = new HyperCoreGateway(owner, creForwarder, relayer, PERP_INDEX, DEX);

@@ -38,8 +38,8 @@ import {HyperCoreGateway} from "./HyperCoreGateway.sol";
 /// @dev Implements the full ISeiz3Vault interface. What follows from the chain:
 ///        - the short is placed by the relayer a few seconds after `liquidate`, not in the same transaction, and
 ///          `syncHedge` waits for the gateway to acknowledge the order (`settled`) before it reads the result;
-///        - there is no USDC bridge to HyperCore from here: the hedge account is funded on HyperCore, and the margin
-///          moves (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `addApiWallet`) revert `NoBridge`;
+///        - there is no USDC bridge to HyperCore from here: the operator funds the hedge account on HyperCore, and the
+///          vault has no function that moves margin;
 ///        - `activateCore` only starts counting the hedge account, once the gateway shows its margin;
 ///        - the margin there is the operator's (`coreMargin`), never the LPs'. What the hedge earns or loses on top is
 ///          theirs, and since it can't be bridged back either, the operator pays a gain here (`payHedgeGain`).
@@ -101,7 +101,6 @@ contract Seiz3VaultRemote is
     uint256 public marginFloat; // USDC (6 dec) on the xyz perp account, refreshed on sync
     uint8 public pauseFlags;
     uint64 public lastUnwindAt; // last `unwindStep`; a hook fill doesn't count
-    uint32 public marginDepositDex; // kept for ISeiz3Vault: always perpDexIndex
     bool public coreFunded; // set by `activateCore`; until then the hedge account's USDC isn't counted
     uint256 public coreMargin; // USDC (6 dec) on HyperCore that is the operator's, not the LPs'
     uint256 public cashBefore; // the hedge account's cash (`usdcHeld`) when the last margin move started
@@ -130,9 +129,6 @@ contract Seiz3VaultRemote is
         uint32 perpDexIndex;
         uint8 szDecimals; // from Hyperliquid's info API (`meta`) in the deploy script
     }
-
-    /// @notice No USDC route to HyperCore from this chain: margin is funded on HyperCore, to the hedge account.
-    error NoBridge();
 
     constructor(address owner_, Wiring memory w)
         ERC20("Seiz3 Vault USDC", "abUSDC")
@@ -166,7 +162,6 @@ contract Seiz3VaultRemote is
         perpDexIndex = w.perpDexIndex;
         szDecimals = w.szDecimals;
         nvdaxIsCurrency0 = nvdax0;
-        marginDepositDex = w.perpDexIndex;
     }
 
     function _decimalsOffset() internal pure override returns (uint8) {
@@ -388,21 +383,6 @@ contract Seiz3VaultRemote is
         _sendHedge(gap, corePx, tries, r);
     }
 
-    /// @notice No USDC route to HyperCore from this chain: the hedge account is funded on HyperCore.
-    function topUpMargin(uint256) external pure {
-        revert NoBridge();
-    }
-
-    /// @notice No USDC route back from HyperCore to this chain.
-    function withdrawMargin(uint256) external pure {
-        revert NoBridge();
-    }
-
-    /// @notice The relayer keeps the hedge account's USDC on the xyz DEX.
-    function sweepSpotToDex() external pure {
-        revert NoBridge();
-    }
-
     // ═══ unwind ════════════════════════════════════════════════════════════
 
     /// @notice Sell one chunk of NVDAx into v4 and queue a reduce-only buy of the short it no longer needs.
@@ -529,11 +509,6 @@ contract Seiz3VaultRemote is
         emit MarketAllowed(Id.unwrap(id), allowed);
     }
 
-    /// @notice Margin always sits on the perp DEX here (kept for ISeiz3Vault).
-    function setMarginDepositDex(uint32) external pure {
-        revert NoBridge();
-    }
-
     /// @notice Start counting the hedge account, once the gateway shows the margin put there (fund it on HyperCore first).
     ///         All it holds now is the operator's margin, so the share price doesn't move; from here on it follows the
     ///         hedge's result. Calling it again does nothing.
@@ -575,11 +550,6 @@ contract Seiz3VaultRemote is
         coreMargin += amount;
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit HedgeGainPaid(amount);
-    }
-
-    /// @notice The relayer holds the hedge account's keys; there is no agent wallet to add from here.
-    function addApiWallet(address, string calldata) external pure {
-        revert NoBridge();
     }
 
     function pause() external onlyOwner {

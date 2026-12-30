@@ -20,7 +20,7 @@ Uniswap v4 (theirs) ◄─ Seiz3HookRemote ─┘   ▲                     ▲ 
 
 | Piece | What it is |
 | --- | --- |
-| [`Seiz3VaultRemote`](contracts/src/remote/Seiz3VaultRemote.sol) | ERC-4626 USDC vault: liquidates on Morpho, queues the matching short on the gateway, unwinds into Uniswap v4. `syncHedge` waits for the gateway's `settled()`; margin moves revert `NoBridge` (the hedge account is funded on HyperCore) |
+| [`Seiz3VaultRemote`](contracts/src/remote/Seiz3VaultRemote.sol) | ERC-4626 USDC vault: liquidates on Morpho, queues the matching short on the gateway, unwinds into Uniswap v4. `syncHedge` waits for the gateway's `settled()`; it can't move margin (the hedge account is funded on HyperCore) |
 | [`Seiz3HookRemote`](contracts/src/remote/Seiz3HookRemote.sol) | The v4 hook on the vault's pool: fills buyers from the vault's stock and sets the fee by market hours; its HyperCore reads go through the gateway |
 | [`HyperCoreGateway`](contracts/src/remote/HyperCoreGateway.sol) | HyperCore's precompiles + CoreWriter for a chain without them: stores the vault's orders for the relayer, serves the precompile-shaped reads from the last snapshot (newer of relayer / CRE wins; older than `maxStateAge` → reads revert, the vault fails closed), and `settled()` once every order is acknowledged and the last snapshot came with those acknowledgements or after them |
 | [`RiskParams`](contracts/src/RiskParams.sol) | Owner-set caps and market flag (the `market` bot keeps them current), overridden by a CRE report while its feed is on (`maxReportAge` > 0) |
