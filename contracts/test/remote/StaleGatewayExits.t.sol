@@ -25,8 +25,7 @@ contract StaleGatewayExitsTest is RemoteBase {
     // ─── nothing open: the age doesn't matter ─────────────────────────────
 
     /// Up to ten years of silence, with or without a rest of stock too small for an order: both LPs leave with what a
-    /// fresh snapshot would have paid them, one of them through the queue. That is all of it, but for the rest itself and
-    /// what the vault holds back while it has one.
+    /// fresh snapshot would have paid them, one of them through the queue. That is all of it, but for the rest itself.
     function testFuzz_emptyVault_paysEveryLpHoweverLongTheSilence(uint256 silence, uint256 dust) public {
         dust = bound(dust, 0, UNIT - 1);
         _start(SEIZE + dust);
@@ -36,8 +35,7 @@ contract StaleGatewayExitsTest is RemoteBase {
         uint256 worth2 = Math.min(vault.convertToAssets(vault.queued(lp2)), asked);
         uint256 most = vault.maxWithdraw(lp);
         uint256 rest = vault.inventory(); // the last sale may have taken it along
-        uint256 held = rest == 0 ? 0 : risk.get().withdrawReserve + Units.value(rest, CRASH_PX);
-        assertApproxEqAbs(most, worth - held, 2, "setup: USDC for both");
+        assertApproxEqAbs(most, worth - Units.value(rest, CRASH_PX), 2, "setup: USDC for both");
 
         _silence(silence, _maxAge(), 3650 days);
         assertEq(_worth(lp), worth, "the same price as before");

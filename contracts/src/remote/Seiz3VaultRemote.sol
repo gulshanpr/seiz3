@@ -424,8 +424,8 @@ contract Seiz3VaultRemote is
     /// @dev Until that buy lands, the short is over the stock by the chunk plus whatever HyperCore left unfilled of
     ///      earlier buys. The chunk is sized to keep the two together within `maxUnhedged`. If that leaves nothing to
     ///      sell, the step only buys the short back: `syncHedge` calls such a gap hedged and would leave it.
-    ///      The swap's price limit caps impact at `maxImpactBps`; `minOut` is measured against the Core oracle,
-    ///      the price the short is bought back at.
+    ///      The swap's price limit caps impact at `maxImpactBps`; `minOut` is measured against the Core oracle, the price
+    ///      the short is bought back at. It is rounded down as the pool's payout is, or some dust could never be sold.
     function unwindStep() external nonReentrant {
         if (pauseFlags & PAUSE_OWNER != 0) revert VaultPaused();
         if (pendingHedge.delta != 0) revert HedgePending();
@@ -451,7 +451,7 @@ contract Seiz3VaultRemote is
         (uint256 sold, uint256 usdcOut) = abi.decode(poolManager.unlock(abi.encode(chunk, limit)), (uint256, uint256));
         inUnwind = false;
         if (sold == 0) revert NothingSold();
-        if (usdcOut * BPS < Units.value(sold, pxUsdc) * (BPS - r.maxSlippageBps)) revert Slippage();
+        if (usdcOut < Units.value(sold, pxUsdc) * (BPS - r.maxSlippageBps) / BPS) revert Slippage();
 
         _afterSale(inv, sold, usdcOut, actual, corePx, r);
         emit Unwound(sold, usdcOut);
@@ -809,16 +809,16 @@ contract Seiz3VaultRemote is
     }
 
     /// @dev With no stock and no order in flight, a short that is still open is one `_isHedged` found too small to close.
-    ///      It can stay open for long, so it doesn't hold the reserve back from the LPs.
+    ///      It can stay open for long, so it doesn't hold the reserve back from the LPs. Nor does dust (`_exposed`).
     function _freeIdle() internal view returns (uint256) {
         uint256 idle = usdc.balanceOf(address(this));
-        bool exposed = inventory != 0 || pendingHedge.delta != 0;
-        uint256 reserve = exposed ? risk.get().withdrawReserve : 0;
+        uint256 reserve = _exposed() ? risk.get().withdrawReserve : 0;
         return idle > reserve ? idle - reserve : 0;
     }
 
     /// @dev Whether something is open that the next snapshot can show a loss on: stock, or an order in flight. Stock under
-    ///      one Core size unit doesn't count: it can stay for long, and is worth too little to leave ahead of.
+    ///      one Core size unit doesn't count: no order can hedge it, and it is worth too little to leave ahead of. It can
+    ///      stay for long, and whoever calls `liquidate` or buys from the hook decides whether some is left.
     function _exposed() internal view returns (bool) {
         return _target() != 0 || pendingHedge.delta != 0;
     }
