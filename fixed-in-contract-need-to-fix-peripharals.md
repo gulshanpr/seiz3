@@ -10,16 +10,6 @@ Came up with audit finding 12 (the hook accepts a fill below the hedge minimum).
 - **To do:** in `SwapCard`, count nothing from the vault when it would be worth less than `MIN_FILL`, and keep `MIN_FILL` back when the purchase would leave less. Hooks deployed before this fix don't have `MIN_FILL()`, so change it together with the redeploy.
 - **Also then:** the demo buyer accepts `BUYER_USDC` from 12 ([`env.ts`](packages/bots/src/env.ts#L49)). At the ask that buys a little less than 12 USDC of stock at the oracle price, so it would go to the curve. Raise the lower bound to 15. The default of 20 is fine.
 
-## The keeper's breaker never recovers once it opens
-
-Came up with audit finding 02 (a hook purchase blocks the vault's next liquidation). It is a separate bug and not part of that fix.
-
-- **Problem:** three failures in a row (failed sends, RPC timeouts) open the breaker. The README says the keeper retries after a minute (`BREAKER_COOLDOWN_MS`, 60000 in `docker-compose.base.yml`), but it never does. Until someone restarts it, it sends no liquidations, syncs or unwinds.
-- **Cause:** `tick()` returns as soon as [`breaker.isOpen()`](packages/keeper/src/index.ts#L146) is true. The rule that lets one trial send through after the cooldown is in [`Breaker.canSend()`](packages/keeper/src/breaker.ts#L45), which comes later in the same tick and is never reached.
-- **Checked:** on a local stack on 2026-12-29 with a 10-second cooldown, the breaker stayed open for 149 seconds, until the run was stopped, and the keeper tried nothing.
-- **To do:** while the breaker is open and the cooldown is running, do nothing. After that, let one send through: success closes the breaker, failure starts another cooldown. With a cooldown of 0 it should still wait for a restart. Start with a failing test for the check in the tick loop; the `Breaker` class itself already has tests.
-- **Until then:** restart the keeper when its `/health` endpoint says `breaker-open`.
-
 ## Nothing tells the operator that LPs are waiting for the hedge's gain
 
 Came up with audit finding 04 (the share price counts USDC that the vault cannot pay).
@@ -156,6 +146,8 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 - **The two go together:** the keeper now sends `queueOwed` to the risk engine, which refuses a request without it. With a new risk engine and an old keeper, the keeper does nothing at all, not even `syncHedge`.
 - **Checked:** on a local stack on 2026-12-30, the old keeper on the new vault sold stock once, then had 86 liquidations refused in 90 seconds, and the queued LP wasn't paid. With the new keeper the LP was paid after 16 seconds.
 - **Finding 17 needs the new keeper too:** after a margin top-up, only the keeper's next sync sends a short that HyperCore closed. The old keeper never sends that sync. On a local stack on 2026-12-30 it left the stock without a short and deposits open until the run ended. With the new keeper the short was sent within 5 seconds. If it happens, anyone can call `syncHedge()` on the vault.
+- **The running keeper can also stop for good:** after three failed sends in a row its breaker opens and never tries again. That is fixed with finding 22, and the rebuild brings it. Until then, restart the keeper when its `/health` endpoint says `breaker-open`.
+- **Start the relayer first:** without a fresh snapshot on the gateway, the vault's margin views revert and the keeper stops at its startup check. `base-stack.sh sepolia live` waits for the relayer, and in docker the keeper restarts until the first snapshot is there.
 - **To do with the redeploy:** update both before the new vault goes live, or together with it. They work with the old vault too. `pnpm base:up` rebuilds the image they share. On the VPS, add `--build` to the command in [`docker-compose.vps.yml`](docker-compose.vps.yml#L3), or the old image keeps running.
 
 ## Stock without a short can't be sold until finding 28 is fixed
@@ -232,7 +224,7 @@ Came up with audit finding 19 too. Demo only, and rare with the new relayer.
 Applies to every finding, not just 19. Nothing to fix in the code.
 
 - **Problem:** the vault, the hook, the gateway and `RiskParams` on Base Sepolia can't be upgraded, so they keep the audit's bugs whatever is merged. Sending the relayer ETH gets the live stack running again, but on the old contracts. It is fine for a testnet demo; don't put real money in.
-- **When:** redeploy once, after the audit is done. Findings 22 and 28 still change the vault, and 28 the hook too, so an earlier redeploy would have to be repeated.
+- **When:** redeploy once, after the audit is done. Finding 28 still changes the vault and the hook, so an earlier redeploy would have to be repeated.
 - **From where:** the top branch of the stack, or after merging all of its pull requests. `main` and `improve-contract` don't have the fixes yet.
 - **Before the new contracts, or together with them:** the new relayer, keeper and risk engine, and ETH for the relayer. The new stack uses the same relayer account unless `BASE_RELAYER_PRIVATE_KEY` changes. The other entries that mention the redeploy have the details.
 - **Until the new relayer runs:** don't use `to-xyz` or `from-xyz` while LPs have money in the vault. The old relayer can miss USDC on its way between the two balances, and the share price is off by as much until its next snapshot.
