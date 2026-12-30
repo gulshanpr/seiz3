@@ -273,11 +273,11 @@ contract MarginLimitPauseTest is RemoteBase {
         vault.liquidate(market, borrower2, seized);
     }
 
-    /// @dev Under this the vault pauses: what is missing from an empty account.
+    /// @dev Under this the vault pauses: what is missing from an account with the same short and nothing else.
     function _requiredMargin() internal returns (uint256 required) {
         uint256 clean = vm.snapshotState();
         core.forceDexBalance(hedge, 0);
-        core.forcePosition(hedge, 0, 0);
+        core.forcePosition(hedge, core.szi(hedge), _abs(core.szi(hedge)) * core.markPx());
         _post(gateway.executedNonce());
         required = vault.marginShortfall();
         vm.revertToState(clean);
