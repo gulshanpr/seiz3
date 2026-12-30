@@ -268,7 +268,7 @@ contract BeforeActivationInvariantsTest is UnactivatedVault {
         vm.prank(owner);
         if (which == 0) vault.pause();
         else if (which == 1) vault.unpause();
-        else if (which == 2) vault.startMarginMove();
+        else if (which == 2) vault.startMarginMove(CORE_MARGIN, true);
         else vault.payHedgeGain(type(uint256).max);
     }
 

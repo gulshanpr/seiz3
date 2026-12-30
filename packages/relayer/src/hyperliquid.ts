@@ -47,6 +47,9 @@ export function toCoreState(
   };
 }
 
+/** Most readings per snapshot. More would let anyone hold it up by sending the account dust, again and again. */
+const MAX_READINGS = 5;
+
 /**
  * The hedge account on Hyperliquid: the relayer signs the vault's orders with its key (or an API wallet it approved)
  * and reads the account back through the info API.
@@ -56,6 +59,7 @@ export class HyperliquidBackend implements HyperCoreBackend {
   private readonly info: InfoClient;
   private readonly exchange: ExchangeClient;
   private known = false; // the account exists on HyperCore (never goes back)
+  private spot: string | undefined; // the spot USDC it held when last read
 
   constructor(
     privateKey: Hex,
@@ -67,18 +71,28 @@ export class HyperliquidBackend implements HyperCoreBackend {
     this.exchange = new ExchangeClient({ transport, wallet: privateKeyToAccount(privateKey) });
   }
 
+  /**
+   * The perp DEX and the spot balance come in two answers. USDC that moves from one to the other in between would show in
+   * neither, or in both, and the vault's share price would be off by as much until the next snapshot, for anyone to
+   * deposit or leave at. So the spot balance is read last, and both again if it isn't what it was the time before.
+   */
   async snapshot(): Promise<CoreState> {
-    const [state, [meta, ctxs], spot, exists] = await Promise.all([
-      this.info.clearinghouseState({ user: this.account, dex: this.opts.dex }),
-      this.info.metaAndAssetCtxs({ dex: this.opts.dex }),
-      this.info.spotClearinghouseState({ user: this.account }),
-      this.exists(),
-    ]);
-    const i = meta.universe.findIndex((u) => u.name === this.opts.coin);
-    const ctx = ctxs[i];
-    if (i < 0 || ctx === undefined) throw new Error(`${this.opts.coin} not in ${this.opts.dex}'s meta`);
-    const usdc = spot.balances.find((b) => b.coin === "USDC")?.total ?? "0";
-    return toCoreState(state, ctx, usdc, this.opts.coin, this.opts.szDecimals, exists);
+    for (let reading = 1; ; reading++) {
+      const before = this.spot;
+      const [state, [meta, ctxs], exists] = await Promise.all([
+        this.info.clearinghouseState({ user: this.account, dex: this.opts.dex }),
+        this.info.metaAndAssetCtxs({ dex: this.opts.dex }),
+        this.exists(),
+      ]);
+      const { balances } = await this.info.spotClearinghouseState({ user: this.account });
+      this.spot = balances.find((b) => b.coin === "USDC")?.total ?? "0";
+      if (this.spot !== before && reading < MAX_READINGS) continue;
+
+      const i = meta.universe.findIndex((u) => u.name === this.opts.coin);
+      const ctx = ctxs[i];
+      if (i < 0 || ctx === undefined) throw new Error(`${this.opts.coin} not in ${this.opts.dex}'s meta`);
+      return toCoreState(state, ctx, this.spot, this.opts.coin, this.opts.szDecimals, exists);
+    }
   }
 
   async place(o: GatewayOrder): Promise<PlaceResult> {

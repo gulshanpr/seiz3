@@ -3,6 +3,7 @@ pragma solidity ^0.8.28;
 
 import {PrecompileLib} from "@hyper-evm-lib/src/PrecompileLib.sol";
 import {ReceiverTemplate} from "../cre/ReceiverTemplate.sol";
+import {Units} from "../libs/Units.sol";
 
 /// @title HyperCoreGateway
 /// @notice HyperCore's read precompiles and CoreWriter, for a vault on an EVM chain that has neither (Base Sepolia).
@@ -256,6 +257,23 @@ contract HyperCoreGateway is ReceiverTemplate {
     function spotBalance(address user, uint64 token) external view returns (PrecompileLib.SpotBalance memory b) {
         Snapshot memory s = _read(perpIndex);
         if (user == account && token == 0) b.total = s.spotUsdcWei;
+    }
+
+    /// @notice USDC (6 dec) the hedge account holds: on the vault's perp DEX, plus its spot balance. Not a precompile: the
+    ///         vault is short of room, and this saves it two reads and the arithmetic.
+    /// @return total with what the open position has earned or lost so far
+    /// @return cash without that. A price move doesn't change it and a transfer does, by just the amount sent: so the
+    ///         vault can tell the operator's margin from the hedge's result. Fills (by what they realise), fees and
+    ///         funding change it too.
+    function usdcHeld() external view returns (uint256 total, uint256 cash) {
+        Snapshot memory s = _read(perpIndex);
+        uint256 spot = Units.spotWeiToUsdc(s.spotUsdcWei);
+        int256 value = s.accountValue;
+        int256 pnl = int256(uint256(s.ntlPos)) - int256(uint256(s.entryNtl)); // a long's
+        if (s.szi < 0) pnl = -pnl;
+        int256 rest = value - pnl + int256(spot);
+        total = (value > 0 ? uint256(value) : 0) + spot;
+        cash = rest > 0 ? uint256(rest) : 0;
     }
 
     /// @notice coreUserExists precompile: the hedge account as last seen, however old (an account never disappears).

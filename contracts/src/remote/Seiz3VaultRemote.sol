@@ -104,7 +104,8 @@ contract Seiz3VaultRemote is
     uint32 public marginDepositDex; // kept for ISeiz3Vault: always perpDexIndex
     bool public coreFunded; // set by `activateCore`; until then the hedge account's USDC isn't counted
     uint256 public coreMargin; // USDC (6 dec) on HyperCore that is the operator's, not the LPs'
-    uint256 public heldCoreUsdc; // `coreUsdc` when the last margin move started
+    uint256 public cashBefore; // the hedge account's cash (`usdcHeld`) when the last margin move started
+    uint256 public cashAfter; // what the gateway has to show for that move to end
     mapping(Id => bool) public marketAllowed;
 
     // ─── LP state ─────────────────────────────────────────────────────────
@@ -188,10 +189,16 @@ contract Seiz3VaultRemote is
         if (inv != 0) assets += Units.value(inv, _corePxUsdc(_oraclePx()));
     }
 
-    /// @dev `coreUsdc`, held still while the operator moves margin. It is read either way, to fail closed when stale.
-    function _countedCoreUsdc() internal view returns (uint256 core) {
-        core = coreUsdc();
-        if (pauseFlags & PAUSE_FUNDING != 0) core = heldCoreUsdc;
+    /// @dev `coreUsdc`. While the operator moves margin, the account's cash counts as it was before, so the transfer
+    ///      doesn't show, whenever it arrives. The open short's result still counts: the stock's does too.
+    function _countedCoreUsdc() internal view returns (uint256) {
+        (uint256 total, uint256 cash) = _usdcHeld();
+        return pauseFlags & PAUSE_FUNDING == 0 ? total : Math.saturatingSub(total + cashBefore, cash);
+    }
+
+    /// @dev What the gateway shows of the hedge account, with and without the open short's result; 0 until `activateCore`.
+    function _usdcHeld() internal view returns (uint256 total, uint256 cash) {
+        if (coreFunded) return gateway.usdcHeld();
     }
 
     /// @notice USDC the hedge has earned on HyperCore. It is the LPs' and in the share price, but the vault can't pay
@@ -210,10 +217,8 @@ contract Seiz3VaultRemote is
     /// @notice USDC the hedge account holds on HyperCore, the operator's margin included: account value on the xyz DEX
     ///         (already includes the short's uPnL) plus any spot USDC. Zero until `activateCore`, which also keeps the
     ///         seed deposit free of gateway reads (nothing has been observed yet when the deploy script runs).
-    function coreUsdc() public view returns (uint256) {
-        if (!coreFunded) return 0;
-        uint256 spot = Units.spotWeiToUsdc(gateway.spotBalance(address(this), HedgeLib.USDC_TOKEN).total);
-        return _dexAccountValue() + spot;
+    function coreUsdc() public view returns (uint256 total) {
+        (total,) = _usdcHeld();
     }
 
     /// @notice Always 0: nothing moves to HyperCore from this chain (kept for ISeiz3Vault).
@@ -549,13 +554,17 @@ contract Seiz3VaultRemote is
     }
 
     /// @notice Call before sending margin to the hedge account on HyperCore or taking some out. It pauses the vault and
-    ///         holds the HyperCore part of the share price still, so the move can't raise or lower it. Once the gateway
-    ///         shows the new balance, `unpause` books whatever moved as the operator's.
-    /// @dev What the hedge earns or loses in between is the operator's too, so keep it short. Exits stay open.
-    function startMarginMove() external onlyOwner {
+    ///         keeps the transfer out of the share price. Once the gateway shows it, `unpause` books it as the operator's.
+    ///         Exits stay open, at a share price that follows the stock and its short as always.
+    /// @dev Call it again during a move to correct the amount, with 0 if nothing was moved in the end.
+    /// @param amount USDC (6 dec) that is sent or taken out. The operator can't take out more than its own: the hedge's
+    ///        gain has to be paid first (`payHedgeGain`).
+    /// @param toCore true to send margin, false to take some out
+    function startMarginMove(uint256 amount, bool toCore) external onlyOwner {
         if (!coreFunded) revert CoreAccountMissing();
-        if (pauseFlags & PAUSE_FUNDING != 0) revert VaultPaused();
-        heldCoreUsdc = coreUsdc();
+        if (!toCore && amount > coreMargin) revert ExceedsCore();
+        if (pauseFlags & PAUSE_FUNDING == 0) (, cashBefore) = _usdcHeld();
+        cashAfter = toCore ? cashBefore + amount : cashBefore - amount;
         _setPause(PAUSE_OWNER | PAUSE_FUNDING);
     }
 
@@ -580,14 +589,17 @@ contract Seiz3VaultRemote is
     }
 
     /// @notice Manual override: clears every flag. A sync re-pauses if the hedge or margin is still bad.
-    ///         After `startMarginMove` it books the margin that moved, and reverts if some of `hedgeGain` went with it:
-    ///         that has to be paid first.
+    ///         After `startMarginMove` it books the margin that moved, and reverts until the gateway shows just that.
+    /// @dev Unpaused on a snapshot from before the transfer, the next one would bring in a top-up as the hedge's gain, for
+    ///      anyone who deposits in between to share, or charge the LPs for margin taken out.
+    ///      A fill, a fee or funding during the move changes the cash too. That is the operator's: it corrects the amount.
     function unpause() external onlyOwner {
         if (pauseFlags & PAUSE_FUNDING != 0) {
-            (uint256 core, uint256 held) = (coreUsdc(), heldCoreUsdc);
-            if (coreMargin + core < held) revert ExceedsCore();
-            coreMargin = coreMargin + core - held;
-            emit MarginMoved(core > held ? core - held : held - core, core > held);
+            (, uint256 cash) = _usdcHeld();
+            uint256 before = cashBefore;
+            if (cash != cashAfter) revert LowMargin();
+            coreMargin = coreMargin + cash - before;
+            emit MarginMoved(cash > before ? cash - before : before - cash, cash > before);
         }
         _clearPause(PAUSE_HEDGE | PAUSE_MARGIN | PAUSE_OWNER | PAUSE_FUNDING);
     }

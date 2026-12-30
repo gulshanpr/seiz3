@@ -293,6 +293,23 @@ abstract contract RemoteBase is Test {
         _sync();
     }
 
+    /// @dev The operator's whole margin move: afterwards the hedge account has `balance`, plus what its open short has
+    ///      earned or lost.
+    function _moveMargin(uint64 balance) internal {
+        _announceMove(balance);
+        core.forceDexBalance(hedge, balance);
+        _post(gateway.executedNonce());
+        vm.prank(owner);
+        vault.unpause();
+    }
+
+    /// @dev The operator says what it is about to send or take out to get to `balance`.
+    function _announceMove(uint64 balance) internal {
+        uint64 was = core.dexBalance(hedge, DEX);
+        vm.prank(owner);
+        vault.startMarginMove(balance > was ? balance - was : was - balance, balance > was);
+    }
+
     // ─── chain / market control ───────────────────────────────────────────
 
     function _nextBlock(uint256 secs) internal {
