@@ -385,33 +385,68 @@ activate_core() {
   send "$vault" "activateCore(uint256)" "$shown"
 }
 
-# margin <usdc>: the operator adds margin on HyperCore, or takes some out (margin -50). The vault is paused and its share
-# price held until the gateway shows the move, which is then booked as the operator's. Send it in one transfer: half the
-# amount counts as shown, since fees and an open short's PnL blur it. Stopped halfway, run it again to finish.
+# margin <usdc>: the operator adds margin on HyperCore, or takes some out (margin -50). The vault is paused, with the
+# transfer kept out of the share price, until the gateway shows just that amount, which is then booked as the operator's.
+# Run it again to finish a move that was stopped halfway, with the right amount if another was sent, or 0 if none was.
 margin() {
-  local amount=${1:?usage: margin <usdc>, negative to take margin out} vault core held need
+  local amount vault core reason behind before cash moved off told=0
+  amount=$(cast parse-units -- "${1:?usage: margin <usdc>, negative to take margin out}" 6)
   vault=$(json "$DEP_JSON" vault)
-  core=$(sim && json "$INFRA_JSON" core || echo "")
-  need=$((amount * 1000000 / 2))
-  [[ $need != 0 ]] || { echo "margin <usdc>, negative to take margin out" >&2; exit 1; }
   if (($(call "$vault" "pauseFlags()(uint8)") & 8)); then
-    echo "a margin move is already under way: waiting for it"
+    echo "a margin move is already under way: it is $(usd "$amount") USDC now"
+    announce_move "$vault" "$amount"
   else
-    send "$vault" "startMarginMove()"
+    [[ $amount != 0 ]] || { echo "margin <usdc>, negative to take margin out" >&2; exit 1; }
+    announce_move "$vault" "$amount"
     if sim; then
+      core=$(json "$INFRA_JSON" core)
       send "$core" "forceDexBalance(address,uint64)" "$HEDGE" \
-        $(($(call "$core" "dexBalance(address,uint32)(uint64)" "$HEDGE" "$PERP_DEX_INDEX") + amount * 1000000))
+        $(($(call "$core" "dexBalance(address,uint32)(uint64)" "$HEDGE" "$PERP_DEX_INDEX") + amount))
+    else
+      echo "vault paused: now move $(usd "$amount") USDC on HyperCore ($HEDGE)"
     fi
   fi
-  held=$(call "$vault" "heldCoreUsdc()(uint256)")
-  sim || echo "vault paused, share price held: now move $amount USDC on HyperCore ($HEDGE)"
-  until core=$(call "$vault" "coreUsdc()(uint256)" 2>/dev/null) && [[ -n $core ]] &&
-    ((need > 0 ? core - held >= need : core - held <= need)); do
+  before=$(call "$vault" "cashBefore()(uint256)")
+  # what the vault says while the transfer doesn't show, or something else changed the balance too
+  behind="$(cast sig "LowMargin()")|$(cast sig "StaleState(uint64)")"
+  until reason=$(cast call "$vault" "unpause()" --from "$DEPLOYER" --rpc-url "$RPC" 2>&1); do
+    [[ $reason =~ $behind ]] || { echo "$reason" >&2; exit 1; }
+    if cash=$(hedge_cash 2>/dev/null) && [[ -n $cash ]]; then
+      moved=$((cash - before)) off=$((cash - before - amount))
+      # up to 1 USDC and 1% off: it is there, and a fee, funding or an order that filled meanwhile goes with it
+      if ((${off#-} <= 1000000 && ${off#-} * 100 <= ${amount#-})); then
+        amount=$moved
+        announce_move "$vault" "$amount"
+        continue
+      elif ((moved != 0 && moved != told)); then
+        echo "the gateway shows $(usd "$moved") USDC moved, not $(usd "$amount"). If that is all you sent, stop this and" \
+          "run: scripts/base-stack.sh $NET margin $(usd "$moved")"
+        told=$moved
+      fi
+    fi
     sleep 2
   done
   send "$vault" "unpause()"
-  echo "booked $(usd $((core - held))) USDC: operator margin $(usd "$(call "$vault" "coreMargin()(uint256)")") USDC," \
+  echo "booked $(usd "$amount") USDC: operator margin $(usd "$(call "$vault" "coreMargin()(uint256)")") USDC," \
     "totalAssets $(usd "$(call "$vault" "totalAssets()(uint256)")")"
+}
+
+# tell the vault what is being moved, USDC 6 dec: < 0 is taken out
+announce_move() {
+  local vault=$1 amount=$2 reason
+  local args=("${amount#-}" "$( ((amount > 0)) && echo true || echo false)")
+  if ! reason=$(cast call "$vault" "startMarginMove(uint256,bool)" "${args[@]}" --from "$DEPLOYER" --rpc-url "$RPC" 2>&1); then
+    [[ $reason =~ $(cast sig "ExceedsCore()") ]] &&
+      reason="$(usd "${amount#-}") USDC is more than the operator's margin: the rest is the hedge's gain, pay that first (pay-gain)"
+    echo "$reason" >&2
+    exit 1
+  fi
+  send "$vault" "startMarginMove(uint256,bool)" "${args[@]}"
+}
+
+# what the gateway shows on HyperCore without the open short's result, USDC 6 dec
+hedge_cash() {
+  cast call "$(json "$DEP_JSON" hyperCoreGateway)" "usdcHeld()(uint256,uint256)" --rpc-url "$RPC" | sed -n 2p | awk '{print $1}'
 }
 
 # pay-gain: the hedge's earnings are the LPs' but sit on HyperCore: pay them here, and keep as much there in return
