@@ -190,7 +190,7 @@ contract StaleHookPriceTest is RemoteBase {
         assertEq(vault.inventory(), stock);
     }
 
-    /// The default leaves the relayer's default heartbeat (10 s) time to land, and is stricter than the vault's limit.
+    /// The default leaves the relayer's heartbeat while there is stock (10 s) time to land, and is stricter than the vault's limit.
     function test_maxFillAge_default() public view {
         assertGt(hook.maxFillAge(), 10);
         assertLt(hook.maxFillAge(), gateway.maxStateAge());

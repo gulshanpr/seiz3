@@ -28,6 +28,11 @@ export const envSchema = z.object({
   TICK_MS: z.coerce.number().int().min(200).default(1000),
   /** A snapshot at least this often, orders or not: keeps the gateway inside maxStateAge and its oracle current. */
   HEARTBEAT_MS: z.coerce.number().int().min(1000).default(10_000),
+  /**
+   * The same while the vault holds stock, if that is shorter than HEARTBEAT_MS. The hook sells only at a price at most
+   * `maxFillAge` old (15 s by default), and a snapshot takes a second or two to land: keep it a few seconds under that.
+   */
+  STOCK_HEARTBEAT_MS: z.coerce.number().int().min(1000).default(10_000),
   /** After placing an order, before reading the account back. */
   SETTLE_DELAY_MS: z.coerce.number().int().min(0).default(1000),
 });

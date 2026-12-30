@@ -84,9 +84,9 @@ contract Seiz3HookRemote is IHooks, Ownable {
     uint32 public perpIndex;
     uint8 public szDecimals;
 
-    /// @notice The oldest gateway snapshot, in seconds, the hook sells at. Keep it just over the relayer's heartbeat
-    ///         (`HEARTBEAT_MS`, 10 s by default): under it, the hook stops selling between two snapshots. It can only be
-    ///         stricter than the gateway's `maxStateAge`, which every read goes by.
+    /// @notice The oldest gateway snapshot, in seconds, the hook sells at. Keep it just over the relayer's heartbeat while
+    ///         the vault holds stock (`STOCK_HEARTBEAT_MS`, 10 s by default): under it, the hook stops selling between two
+    ///         snapshots. It can only be stricter than the gateway's `maxStateAge`, which every read goes by.
     uint32 public maxFillAge = 15;
 
     Settings internal _s;

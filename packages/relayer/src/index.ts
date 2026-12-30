@@ -2,6 +2,7 @@
 //
 //   gateway.orders(n) ─► place on HyperCore (IOC, vault's cloid) ─► read the account ─► gateway.relay(snapshot, ack n)
 //   every HEARTBEAT_MS ─► gateway.relay(snapshot)         (keeps the vault's view of HyperCore inside maxStateAge)
+//   every STOCK_HEARTBEAT_MS while the vault holds stock   (keeps the price inside the hook's maxFillAge)
 //
 // BACKEND=hyperliquid trades the real hedge account (HL_PRIVATE_KEY); BACKEND=mock trades MockHyperCore on a local anvil.
 import { createPublicClient, createWalletClient, defineChain, http, type PublicClient } from "viem";
@@ -63,7 +64,12 @@ const relayer = new Relayer(
   wallet,
   dep.hyperCoreGateway,
   backend,
-  { heartbeatMs: env.HEARTBEAT_MS, settleDelayMs: env.SETTLE_DELAY_MS },
+  {
+    vault: dep.vault,
+    heartbeatMs: env.HEARTBEAT_MS,
+    stockHeartbeatMs: env.STOCK_HEARTBEAT_MS,
+    settleDelayMs: env.SETTLE_DELAY_MS,
+  },
   log,
 );
 log("start", { backend: backend.name, gateway: dep.hyperCoreGateway, hedgeAccount: hedge, signer: signer.address, chainId: dep.chainId });
