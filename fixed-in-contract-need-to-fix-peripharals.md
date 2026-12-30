@@ -17,6 +17,16 @@ Came up with audit finding 04 (the share price counts USDC that the vault cannot
 - **Problem:** what the hedge earns stays on HyperCore until the operator pays it in (`scripts/base-stack.sh <net> pay-gain`). Until then the last LPs out wait in the queue. Only `base-stack.sh status` shows it.
 - **To do:** in [`alerts.ts`](packages/bots/src/alerts.ts), alert when `queuedShares()` and `hedgeGain()` are both above zero. Vaults deployed before finding 04's fix don't have `hedgeGain()`, so add it together with the redeploy.
 
+## A hedge that HyperCore keeps rejecting is retried at full speed, and nobody is told
+
+Came up with audit finding 25 (retries past the 255th reused one order id). The vault now recovers after any number of rejections, so this costs gas and time, not funds.
+
+- **Problem:** while HyperCore rejects the vault's order, the keeper syncs again as soon as the last one is acknowledged ([`riskCalc.ts`](packages/keeper/src/riskCalc.ts#L439)), every few seconds for as long as it takes. Each round costs the keeper about 161,000 gas, the relayer one more transaction, and the hedge account one order. Hyperliquid gives an address 10,000 requests plus one for every USDC it has traded, and then one every 10 seconds; its docs don't say whether rejected orders count.
+- **Nobody is told:** the vault pauses after `maxTries`, and the web's feed says "Hedge stuck". The bots send alerts for low margin and a silent gateway ([`alerts.ts`](packages/bots/src/alerts.ts#L37)), but none for this, though the vault may hold stock without a short all that time.
+- **To do first:** an alert when `pauseFlags` has `PAUSE_HEDGE` (1), with the size of the gap and the relayer's last `reason`.
+- **Then:** let the keeper wait longer between retries once the vault is paused, 30 seconds for example. Not more: that is also how long the stock stays without its short after HyperCore takes orders again.
+- **Also then:** past the 255th attempt `tries` no longer goes up, so the keeper logs a retry as "pending cleared, then hedge … sent" ([`executor.ts`](packages/keeper/src/executor.ts#L177)). Only the log line is wrong.
+
 ## The vault card doesn't say when a queued withdrawal can be claimed
 
 Came up with audit finding 06 (a late LP claims before earlier queued LPs).
