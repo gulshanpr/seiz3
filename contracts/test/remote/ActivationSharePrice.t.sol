@@ -123,6 +123,18 @@ contract ActivationSharePriceTest is RemoteBase {
         assertEq(vault.hedgeGain(), 0);
     }
 
+    // ─── margin the gateway still shows ───────────────────────────────────
+
+    /// The other way round: the operator takes margin out and activates before the relayer's next heartbeat. The vault
+    /// books what is no longer there, and the LPs pay for it.
+    function test_activateCore_booksMarginThatIsGone() public {
+        _post(0);
+        core.forceDexBalance(hedge, CORE_MARGIN / 2);
+        assertTrue(_tryToActivate(CORE_MARGIN / 2));
+        _post(0);
+        assertEq(_worth(lp), LP_DEPOSIT - CORE_MARGIN / 2, "the LP pays for what the operator took out");
+    }
+
     // ─── the attack in the report ─────────────────────────────────────────
 
     /// Closed by finding 4's fix: with the margin in the snapshot, activation books all of it as the operator's.
