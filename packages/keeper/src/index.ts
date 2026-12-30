@@ -143,7 +143,8 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (breaker.isOpen()) {
+    // Open: nothing to do until the cooldown is over. Then the tick runs, and `canSend` below lets one send through.
+    if (breaker.isOpen() && !breaker.halfOpen(nowMs)) {
       telemetry.tick(null);
       telemetry.decision(null, "breaker-open");
       logDecision(null, null, null, "breaker-open", null, undefined);
@@ -305,7 +306,7 @@ async function main(): Promise<void> {
         metrics.inc("seiz3_keeper_receipts_ok_total");
         const verdict = await verifySentAction(state, decision.action);
         if (!verdict.ok) {
-          breaker.recordFailure(nowMs);
+          breaker.recordFailure(Date.now()); // not `nowMs`: a receipt can take longer than the breaker's cooldown
           metrics.inc("seiz3_keeper_verify_failed_total", { action: decision.action.kind });
           telemetry.decision(decision.action.kind, "verify-failed");
           logDecision(state, scan, decision, "verify-failed", execution.hash, {
@@ -331,7 +332,7 @@ async function main(): Promise<void> {
         return;
       }
       default: {
-        breaker.recordFailure(nowMs);
+        breaker.recordFailure(Date.now());
         metrics.inc("seiz3_keeper_failures_total", { status: execution.status });
         telemetry.decision(decision.action.kind, execution.status);
         const failureReason = "reason" in execution ? execution.reason : execution.status;
