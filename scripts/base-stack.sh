@@ -33,7 +33,8 @@
 #   scripts/base-stack.sh sepolia hedge-status # fund the hedge account on HyperCore (Send USDC in the app), then:
 #   scripts/base-stack.sh sepolia to-xyz 120   # its spot USDC → the xyz DEX (the short's margin)
 #   scripts/base-stack.sh sepolia relayer      # own terminal: BACKEND=hyperliquid
-#   scripts/base-stack.sh sepolia activate     # after the last transfer: waits until the gateway shows all of it
+#   scripts/base-stack.sh sepolia activate     # after the last transfer: waits until the gateway shows all of it.
+#                                              # Refuses while an earlier vault's short is open on the hedge account
 #   scripts/base-stack.sh sepolia margin 50    # later top-ups (or -50): move USDC on HyperCore only while this runs, or
 #                                              # the share price counts it as the LPs'
 #   scripts/base-stack.sh sepolia pay-gain     # pay the LPs what the hedge earned on HyperCore (best once flat)
@@ -313,11 +314,42 @@ hedge_usdc6() {
   fi
 }
 
+# what the hedge account has open on HyperCore right now, long or short: USDC 6 dec at the oracle price
+hedge_open_usdc6() {
+  if sim; then
+    local core szi
+    core=$(json "$INFRA_JSON" core)
+    szi=$(call "$core" "szi(address)(int64)" "$HEDGE")
+    echo $((${szi#-} * $(call "$core" "oraclePx()(uint64)")))
+  else
+    hedge_admin snapshot | node -e '
+      let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        const { szi, oraclePx } = JSON.parse(s);
+        console.log(String(BigInt(szi.replace("-", "")) * BigInt(oraclePx)));
+      });'
+  fi
+}
+
+# A position from before activation isn't the new vault's (every deploy uses the same hedge account), but its LPs would
+# carry what it earns or loses from then on. Under MIN_LIQUIDATION it may stay: HyperCore takes no order that small.
+refuse_open_position() {
+  local vault=$1 open least
+  [[ $(call "$vault" "coreFunded()(bool)") != true ]] || return 0 # active already: the short is its own
+  open=$(hedge_open_usdc6)
+  least=$(call "$vault" "MIN_LIQUIDATION()(uint256)")
+  ((open >= least)) || return 0
+  echo "$HEDGE still has $(usd "$open") USDC of NVDA open on HyperCore, from before this vault. Close it first:" \
+    "unwind the vault it belongs to, or, if that one is gone, call syncHedge() on $vault with the relayer running" \
+    "(twice: once to send the order, once after it filled)" >&2
+  exit 1
+}
+
 # the vault starts counting the hedge account's HyperCore USDC once the gateway shows all of it. The vault refuses a
 # snapshot from before the last transfer: that margin would come in later, as the LPs'
 activate() {
   local vault margin behind reason
   vault=$(json "$DEP_JSON" vault)
+  refuse_open_position "$vault"
   margin=$(hedge_usdc6)
   [[ $margin != 0 ]] || { echo "nothing on HyperCore for $HEDGE: fund it first" >&2; exit 1; }
   # what the vault says while the gateway is behind HyperCore; waiting helps with nothing else
@@ -326,8 +358,9 @@ activate() {
     [[ $reason =~ $behind ]] || { echo "$reason" >&2; exit 1; }
     echo "waiting for the relayer to show the $(usd "$margin") USDC of $HEDGE (scripts/base-stack.sh $NET relayer)…"
     sleep 3
-    margin=$(hedge_usdc6) # it may have moved: another transfer, or a short left open there
+    margin=$(hedge_usdc6) # it may have moved: another transfer
   done
+  refuse_open_position "$vault" # the wait may have been long
   send "$vault" "activateCore(uint256)" "$margin"
   echo "vault counts the hedge account: coreUsdc $(usd "$(call "$vault" "coreUsdc()(uint256)")") USDC, operator margin" \
     "$(usd "$(call "$vault" "coreMargin()(uint256)")"), totalAssets $(usd "$(call "$vault" "totalAssets()(uint256)")")"
