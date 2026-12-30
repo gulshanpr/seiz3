@@ -68,25 +68,26 @@ contract LiquidationBeforeActivationTest is UnactivatedVault {
 
     // ─── the issue ────────────────────────────────────────────────────────
 
-    /// With the check, this can't happen any more. Without it, the LPs have the stock's price move and not the short's,
-    /// and `activateCore` makes that final: it books what the short earned or lost as the operator's.
+    /// With the check, this can't happen any more. Without it, the share price has neither the stock nor its short before
+    /// activation, and only the stock's price move after: `activateCore` books what the short earned or lost as the
+    /// operator's.
     function testFuzz_withoutTheCheck_theSharePriceMissesTheShort(uint256 px) public {
         _setPrice(CRASH_PX);
         _setCoreFunded(true);
         _liquidate(SEIZE);
         _setCoreFunded(false);
         _hedgeAndVest();
-        int256 assets = int256(vault.totalAssets());
+        assertEq(vault.totalAssets(), usdc.balanceOf(address(vault)), "the share price shows neither");
+        int256 assets = int256(vault.totalAssets() + Units.value(SEIZE, CRASH_PX));
         int256 onCore = int256(core.accountValue(hedge));
 
         px = _boundPx(px);
         _setPrice(px);
         int256 move = int256(Units.value(SEIZE, px)) - int256(Units.value(SEIZE, CRASH_PX));
         assertEq(int256(core.accountValue(hedge)) - onCore, -move, "the vault is hedged");
-        assertEq(int256(vault.totalAssets()) - assets, move, "but the share price shows only the stock");
 
         _activate();
-        assertEq(int256(vault.totalAssets()) - assets, move, "and never the short");
+        assertEq(int256(vault.totalAssets()) - assets, move, "but the LPs get only the stock's move");
         assertEq(vault.coreMargin(), core.accountValue(hedge), "that went to the operator");
     }
 
