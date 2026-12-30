@@ -360,11 +360,10 @@ contract Seiz3VaultRemote is
         int64 gap = target - actual; // < 0: need more short, > 0: over-short
         uint64 corePx = _oraclePx();
         bool hedged = _isHedged(target, gap, corePx, r);
-        bool more = !hedged && gap < 0; // this call asks for more short
 
-        // the margin has to cover the short it asks for, not just what HyperCore left of the last one
-        bool carried = _checkMargin(more ? target : actual, corePx, r);
-        bool refused = more && !carried;
+        int64 short = _shortToCarry(actual, r);
+        bool carried = _checkMargin(short, corePx, r);
+        bool refused = !carried && short != actual; // more short than the account can open
 
         if (hedged) {
             if (p.delta != 0) emit HedgeConfirmed(actual, target);
@@ -505,13 +504,12 @@ contract Seiz3VaultRemote is
         return _entryMargin(targetNotional + r.maxLiquidation, r);
     }
 
-    /// @notice USDC the hedge account is short of to keep the buffer on the target short (funded on HyperCore).
+    /// @notice USDC missing from the hedge account (funded on HyperCore) for a `syncHedge` now not to pause the vault.
+    ///         0 means that a sync clears `PAUSE_MARGIN`. Reverts if the gateway's snapshot is stale.
     function marginShortfall() external view returns (uint256) {
-        if (inventory == 0) return 0;
         RiskParams.Params memory r = risk.get();
-        uint256 required = _requiredMargin(Units.value(inventory, _corePxUsdc(_oraclePx())), r);
-        uint256 have = _dexAccountValue();
-        return required > have ? required - have : 0;
+        uint256 notional = _shortNotional(_shortToCarry(_shortOnCore(), r), _corePxUsdc(_oraclePx()));
+        return Math.saturatingSub(_requiredMargin(notional, r), _dexAccountValue());
     }
 
     // ═══ admin ═════════════════════════════════════════════════════════════
@@ -721,6 +719,14 @@ contract Seiz3VaultRemote is
             uint256 loss = given - received;
             emit LossAbsorbed(loss, _gains.absorb(loss));
         }
+    }
+
+    /// @dev The short the hedge account's margin has to cover: the one on Core, also where it is over the stock, or all
+    ///      the stock needs if a sync would ask for more. `syncHedge` pauses by it and `marginShortfall` reports by it:
+    ///      were they to differ, the vault could be paused for lack of margin and report that none is missing.
+    function _shortToCarry(int64 actual, RiskParams.Params memory r) internal view returns (int64 short) {
+        short = _target();
+        if (short + int64(r.maxUnhedged) >= actual) short = actual;
     }
 
     /// @dev Refreshes `marginFloat` and sets or clears PAUSE_MARGIN for a short of `szi`.
