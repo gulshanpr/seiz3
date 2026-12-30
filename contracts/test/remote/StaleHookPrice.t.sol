@@ -7,7 +7,6 @@ import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
-import {RiskParams} from "../../src/RiskParams.sol";
 import {Units} from "../../src/libs/Units.sol";
 import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
 import {Seiz3HookRemote} from "../../src/remote/Seiz3HookRemote.sol";
@@ -41,7 +40,7 @@ contract StaleHookPriceTest is RemoteBase {
     function test_oldSnapshot_theBuyerPaysTheCurveAndTheVaultLosesNothing() public {
         uint256 wanted = _capacity();
         assertGt(wanted, 0, "setup: the hook sells");
-        uint256 live = _coreRises(_riseTheBuyBackFollows());
+        uint256 live = _coreRises(_riseOverTheAsk());
         _nextBlock(hook.maxFillAge() + 1);
         uint256 worth = _vaultWorth(live);
         uint256 stock = vault.inventory();
@@ -62,7 +61,7 @@ contract StaleHookPriceTest is RemoteBase {
         (uint256 full, uint256 ask,,) = hook.quote();
         limit = uint32(bound(limit, 0, gateway.maxStateAge()));
         _setMaxFillAge(limit);
-        _coreRises(bound(riseBps, _spreadBps() + 1, _maxRiseBps()));
+        _coreRises(bound(riseBps, _riseOverTheAsk(), _maxRiseBps()));
         age = bound(age, 0, gateway.maxStateAge());
         if (age != 0) _nextBlock(age);
 
@@ -80,9 +79,6 @@ contract StaleHookPriceTest is RemoteBase {
     /// Prices move, snapshots come late or not at all, and the buyer picks the moment: whatever the hook sells goes for the
     /// ask of a price HyperCore had within the limit.
     function testFuzz_everySale_isAtARecentCorePrice(uint256 seed) public {
-        RiskParams.Params memory p = risk.get();
-        p.hedgeCapBps = uint16(2 * _maxRiseBps()); // HyperCore fills every buy-back, so the hook gets to sell again
-        _setRisk(p);
         uint256 limit = hook.maxFillAge();
         uint256 highest = START_PX * (BPS - 2 * _spreadBps()) / BPS; // the pool stays over the ask
         (uint256 seenPx, uint256 seenAt) = (_livePx(), vm.getBlockTimestamp());
@@ -92,6 +88,7 @@ contract StaleHookPriceTest is RemoteBase {
             core.setPx(_raw(bound(seed, CRASH_PX, highest)));
             _nextBlock(bound(seed >> 64, 1, limit));
             if (seed >> 128 & 3 == 0) {
+                core.setMarkPx(_raw(CRASH_PX)); // HyperCore fills every buy-back, so the hook gets to sell again
                 _relay(); // now and then the relayer gets a snapshot through, with any buy-back placed
                 (seenPx, seenAt) = (_livePx(), vm.getBlockTimestamp());
                 (int64 pending,) = _pending();
@@ -107,7 +104,7 @@ contract StaleHookPriceTest is RemoteBase {
             ++sales;
             assertEq(stock - vault.inventory(), wanted);
             assertLe(vm.getBlockTimestamp() - seenAt, limit, "sold at an older price");
-            assertGe(paid, Units.value(wanted, seenPx) * (BPS + _spreadBps()) / BPS, "the price and the spread");
+            assertGe(paid, Units.value(wanted, _leastAsk(seenPx)), "the price and the spread");
         }
         assertGt(sales, 0, "at least the first purchase is in time");
     }
@@ -127,7 +124,7 @@ contract StaleHookPriceTest is RemoteBase {
     function test_nextSnapshot_opensTheHookAtItsPrice() public {
         uint256 full = _capacity();
         uint256 stock = vault.inventory();
-        uint256 live = _coreRises(_riseTheBuyBackFollows());
+        uint256 live = _coreRises(_riseOverTheAsk());
         _nextBlock(hook.maxFillAge() + 1);
         _alignPool(live * (BPS + 2 * _spreadBps() + 1) / BPS); // over the coming ask; the hook sells nothing on the way
         assertEq(vault.inventory(), stock);
@@ -135,8 +132,8 @@ contract StaleHookPriceTest is RemoteBase {
         _post(gateway.executedNonce());
         (uint256 capacity, uint256 ask,,) = hook.quote();
         assertEq(capacity, full);
-        assertEq(ask, Math.mulDiv(live, BPS + _spreadBps(), BPS, Math.Rounding.Ceil));
-        assertGe(_buy(full), Units.value(full, live) * (BPS + _spreadBps()) / BPS);
+        assertGe(ask, _leastAsk(live));
+        assertGe(_buy(full), Units.value(full, _leastAsk(live)));
         assertEq(vault.inventory(), stock - full, "from the vault");
     }
 
@@ -216,9 +213,9 @@ contract StaleHookPriceTest is RemoteBase {
         _alignPool(live);
     }
 
-    /// @dev Over the hook's ask, and still under the limit price of the buy-back, so that one fills.
-    function _riseTheBuyBackFollows() internal view returns (uint256) {
-        return (_spreadBps() + risk.get().hedgeCapBps) / 2;
+    /// @dev The least that takes HyperCore's price over the hook's ask, whose last price step is worth at most a bp.
+    function _riseOverTheAsk() internal view returns (uint256) {
+        return _spreadBps() + 2;
     }
 
     /// @dev Back to where the pool was seeded.
@@ -236,8 +233,14 @@ contract StaleHookPriceTest is RemoteBase {
         hook.setMaxFillAge(age);
     }
 
+    /// @dev The least the hook's ask is over the oracle price: its spread, or the buy-back's limit if that is higher.
     function _spreadBps() internal view returns (uint256) {
-        return hook.settings().spreadOpenBps;
+        return Math.max(hook.settings().spreadOpenBps, risk.get().hedgeCapBps);
+    }
+
+    /// @dev The least the hook asks for a whole NVDAx at an oracle price of `px`, in whole steps of that price.
+    function _leastAsk(uint256 px) internal view returns (uint256) {
+        return Units.pxToUsdc(_raw(px * (BPS + _spreadBps()) / BPS), SZ_DEC);
     }
 
     function _capacity() internal view returns (uint256 capacity) {

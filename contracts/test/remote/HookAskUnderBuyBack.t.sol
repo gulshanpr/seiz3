@@ -12,10 +12,11 @@ import {RemoteBase} from "./RemoteBase.sol";
 /// @notice Audit finding 24 (.solidity-auditor/runs/20261223-030250/full-report.md): the hook sells at the oracle price
 ///         plus its spread (0.10% while the stock market is open), and the buy-back it queues may pay up to
 ///         `hedgeCapBps` (1%) over that price. A HyperCore order fills at the price of whoever it meets, so a seller who
-///         holds the cheapest ask there buys from the hook, sells to the buy-back, and keeps the difference.
+///         held the cheapest ask there bought from the hook, sold to the buy-back, and kept the difference: 3.53 USDC on
+///         2 NVDA here. Now the hook's ask is never under the buy-back's limit price.
 /// @dev Each test starts with the vault Idle, SEIZE of stock hedged one to one, the stock market open (the small spread)
 ///      and the pool over the hook's ask. HyperCore's book is played by MockHyperCore's mark price: an order fills there
-///      if its limit price allows it. The oracle price never moves, so all the vault loses is the seller's.
+///      if its limit price allows it. The oracle price stays put, so all the vault could lose is the seller's.
 contract HookAskUnderBuyBackTest is RemoteBase {
     uint256 internal constant BPS = 10_000;
 
@@ -32,8 +33,8 @@ contract HookAskUnderBuyBackTest is RemoteBase {
         _post(gateway.executedNonce());
     }
 
-    /// One purchase, one ask on HyperCore: the seller ends with no NVDA and more USDC, all of it the vault's.
-    function test_seller_takesTheGapFromTheVault() public {
+    /// One purchase, one ask on HyperCore: the seller ends with no NVDA and no more USDC than before.
+    function test_seller_gainsNothing() public {
         uint256 wanted = _capacity();
         assertGt(wanted, 0, "setup: the hook sells");
         uint256 worth = _vaultWorth();
@@ -41,17 +42,16 @@ contract HookAskUnderBuyBackTest is RemoteBase {
         uint256 paid = _buy(wanted);
         uint256 got = _sellToTheBuyBack(wanted, _limitPx());
 
-        assertGt(got, paid, "sold for more than it cost");
-        assertApproxEqAbs(worth - _vaultWorth(), got - paid, 2, "out of the vault");
-        assertEq(vault.pauseFlags(), 0, "and the vault sees nothing wrong with it");
+        assertLe(got, paid, "sold for no more than it cost");
+        assertGe(_vaultWorth(), worth, "the vault lost nothing");
     }
 
-    /// Whatever the spread, as long as it is under the buy-back's limit.
-    function testFuzz_seller_takesTheGapFromTheVault(uint256 spreadBps) public {
+    /// Whatever the spread, down to none.
+    function testFuzz_seller_gainsNothing(uint256 spreadBps) public {
         _setSpread(bound(spreadBps, 0, risk.get().hedgeCapBps - 1));
         uint256 wanted = _capacity();
         uint256 paid = _buy(wanted);
-        assertGt(_sellToTheBuyBack(wanted, _limitPx()), paid);
+        assertLe(_sellToTheBuyBack(wanted, _limitPx()), paid);
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────

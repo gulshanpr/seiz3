@@ -150,7 +150,7 @@ contract RemoteFlowTest is RemoteBase {
         _fundBuyer();
         (uint256 capacity, uint256 ask,, bool open) = hook.quote();
         assertFalse(open);
-        assertEq(ask, 197.3843e6, "Core oracle + 1% after the bell");
+        assertEq(ask, 197.39e6, "Core oracle + 1% after the bell, up to HyperCore's next price step");
         assertEq(capacity, 2e18, "one fill is at most maxUnhedged");
 
         uint256 idle = usdc.balanceOf(address(vault));

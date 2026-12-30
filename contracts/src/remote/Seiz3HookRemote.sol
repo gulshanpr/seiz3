@@ -37,15 +37,18 @@ uint160 constant SEIZ3_HOOK_FLAGS =
 ///         short) come from the vault's HyperCoreGateway.
 ///         Uniswap v4 hook on the vault's NVDAx/USDC pool. Buyers of NVDAx are filled from the vault's hedged
 ///         inventory at the HyperCore oracle price plus a spread, off the curve (`beforeSwap` returns a delta), and
-///         each fill queues the matching reduce-only buy on HyperCore through `Seiz3VaultRemote.onHookFill`. Whatever
-///         the hook doesn't fill goes to the curve at a fee set by market hours: wide after the bell, tight while
-///         the stock market is open.
+///         each fill queues the matching reduce-only buy on HyperCore through `Seiz3VaultRemote.onHookFill`. The price is
+///         never less than that buy may cost. Whatever the hook doesn't fill goes to the curve at a fee set by market
+///         hours: wide after the bell, tight while the stock market is open.
 /// @dev Fills follow `unwindStep`'s rules: no owner pause, no hedge in flight, the short within `maxUnhedged` of
 ///      −inventory, at most `maxUnhedged` per fill. The short must also be within `maxUnhedged` after the fill, so one
 ///      that is already over the stock leaves room for less. No fill is worth less than `MIN_FILL`, or leaves the vault
 ///      a rest that is: HyperCore would reject the buy-back. A fill sets the vault's pending hedge, so the next one
 ///      waits for `syncHedge`. The hook only sells at its ask when the pool's own price is at or above it, so a buyer
 ///      never pays more than the curve's current price. It holds no tokens between swaps.
+///      The ask is never under the buy-back's limit price (`RiskParams.hedgeCapBps` over the oracle). HyperCore fills an
+///      order at the price of whoever it meets: with a lower ask, a seller there could buy here, sell to the buy-back and
+///      keep the difference. HyperCore's taker fee isn't in the ask; the vault pays it, also when it buys at the limit.
 ///      The ask is only as good as the snapshot it comes from: HyperCore's price is public, so whoever sees it rise
 ///      past the ask first buys under it. The hook stops selling once the snapshot is over `maxFillAge` old; the spread
 ///      has to cover what the price can do in that time.
@@ -65,8 +68,8 @@ contract Seiz3HookRemote is IHooks, Ownable {
     uint160 public constant FLAGS = SEIZ3_HOOK_FLAGS;
 
     struct Settings {
-        uint16 spreadOpenBps; // ask over the Core oracle while the stock market is open
-        uint16 spreadClosedBps; // ask over the Core oracle after the bell
+        uint16 spreadOpenBps; // least the ask is over the Core oracle while the stock market is open (see `_ask`)
+        uint16 spreadClosedBps; // the same after the bell
         uint24 feeOpen; // LP fee (pips) for curve swaps while open, and always for the vault's own sells
         uint24 feeClosed; // LP fee (pips) for everyone else's curve swaps after the bell
         bool fillsEnabled; // kill switch: false turns the hook into a plain dynamic-fee pool
@@ -166,7 +169,8 @@ contract Seiz3HookRemote is IHooks, Ownable {
     ///         over `maxFillAge` old; the fee still follows market hours then.
     /// @return capacity NVDAx (18 dec) the hook would sell in one fill; 0 when fills are blocked or the pool
     ///                  trades below the ask. A buyer who asks for less than `MIN_FILL` gets none of it
-    /// @return ask      USDC (6 dec) per whole NVDAx the hook sells at: Core oracle × (1 + spread)
+    /// @return ask      USDC (6 dec) per whole NVDAx the hook sells at: Core oracle × (1 + spread), or the buy-back's
+    ///                  limit price if that is higher
     /// @return fee      LP fee (pips) a non-vault curve swap pays now
     /// @return open     the stock market flag the spread and fee were picked from
     function quote() public view returns (uint256 capacity, uint256 ask, uint24 fee, bool open) {
@@ -176,13 +180,18 @@ contract Seiz3HookRemote is IHooks, Ownable {
         open = risk.marketOpen();
         Settings memory s = _s;
         fee = open ? s.feeOpen : s.feeClosed;
-        ask = Math.mulDiv(
-            Units.pxToUsdc(_oraclePx(), szDecimals),
-            BPS + (open ? s.spreadOpenBps : s.spreadClosedBps),
-            BPS,
-            Math.Rounding.Ceil
-        );
-        if (s.fillsEnabled && _askIsRecent()) capacity = _capacity(v, risk.get(), ask);
+        RiskParams.Params memory r = risk.get();
+        ask = _ask(open ? s.spreadOpenBps : s.spreadClosedBps, r.hedgeCapBps);
+        if (s.fillsEnabled && _askIsRecent()) capacity = _capacity(v, r, ask);
+    }
+
+    /// @dev The Core oracle price plus the spread, but at least the limit price `Seiz3VaultRemote._sendHedge` puts on the
+    ///      buy-back, rounded up to HyperCore's price grid as it is there.
+    function _ask(uint16 spreadBps, uint16 hedgeCapBps) internal view returns (uint256) {
+        uint8 dec = szDecimals;
+        uint64 corePx = _oraclePx();
+        uint256 withSpread = Math.mulDiv(Units.pxToUsdc(corePx, dec), BPS + spreadBps, BPS, Math.Rounding.Ceil);
+        return Math.max(withSpread, Units.pxToUsdc(Units.offsetPx(corePx, hedgeCapBps, true, dec), dec));
     }
 
     /// @dev HyperCore's clock may run a little ahead of the block's (the gateway allows it): that counts as recent.
