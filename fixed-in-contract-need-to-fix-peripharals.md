@@ -227,6 +227,25 @@ Came up with audit finding 19 too. Demo only, and rare with the new relayer.
 - **Problem:** when the hook offers nothing, the bots' buyer [pushes the pool up to the ask](packages/bots/src/evmBots.ts#L168) first. That used to mean the pool was too low. It can now also mean the snapshot is too old, and then the push costs gas and pool fees for nothing.
 - **To do:** skip the round when the gateway's last snapshot is older than the hook's `maxFillAge()`. Hooks deployed before this fix don't have it, so change it together with the redeploy.
 
+## Choose `hedgeCapBps` and the hook's spreads for the redeploy
+
+Came up with audit finding 24 (the hook ask sits below the buy-back price cap). That is fixed in the hook. What is left are settings, not code, and nothing has to be decided before the redeploy.
+
+- **The hook asks 1% at any hour.** Its ask is now at least the buy-back's limit, `hedgeCapBps` over the oracle, and that is 1% by default. The 0.10% spread for market hours has no effect until `hedgeCapBps` is lower.
+- **An unwind can still pay 1% too much.** `unwindStep` sells into the pool and sends the same kind of buy-back. Anyone can call it, and whoever has the cheapest offer on HyperCore then can ask for the full limit. The hook can refuse to sell too low, but the pool's price is what it is, so only a lower limit helps. The keeper checks that there are offers under the limit, not how good they are.
+- **The taker fee isn't in the ask.** If a hook buy-back fills right at its limit, the vault pays HyperCore's fee (0.27% at most) on top. Nobody earns from it.
+- **Checked:** in a Foundry test on 2026-12-31, one unwind of 2 NVDA (391 USDC) with the cheapest offer right at the limit:
+
+  | `hedgeCapBps` | The seller earns | The vault loses, 1.18 USDC of it to the pool |
+  | --- | --- | --- |
+  | 100 | 2.75 USDC | 5.10 USDC |
+  | 50 | 0.79 USDC | 3.14 USDC |
+  | 30 | 0.01 USDC | 2.36 USDC |
+
+  The highest taker fee costs up to 1.07 USDC per 2 NVDA sold through the hook, and nothing with the hook's spread at `hedgeCapBps` + 30.
+- **To do with the redeploy:** set `hedgeCapBps` to 50 (from [`defaultRisk`](contracts/script/DeployHelpers.sol#L39), which [`RemoteActors.s.sol`](contracts/script/RemoteActors.s.sol#L45) sets again) and `spreadOpenBps` to 80 (`setSettings` on the hook); `spreadClosedBps` can stay at 100. The hook then sells at 0.80% while the market is open and covers the fee.
+- **Not lower than 50 with the demo's market maker:** it quotes 30 bps from the oracle (`MM_SPREAD_BPS`) and leaves a quote alone until it is 15 bps off. The limit also applies to the short after a liquidation: with too few bids that close to the oracle, less of it fills, and the market feed lowers the liquidation cap. Watch the first liquidation after the change.
+
 ## "How it works" shows a lower ask than the new hook's
 
 Came up with audit finding 24 (the hook ask sits below the buy-back price cap). Display only, no funds at risk.
