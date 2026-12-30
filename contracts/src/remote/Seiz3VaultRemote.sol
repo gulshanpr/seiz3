@@ -252,8 +252,10 @@ contract Seiz3VaultRemote is
     ///      is then most of what the LPs have left. It opens again by itself as the gains vest, within a day.
     ///      Closed too if the hedge has lost more than the LPs have: a deposit would only fill that hole.
     ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert.
+    ///      Closed while an order is in flight: until it fills, stock and short don't match, so a price move since the last
+    ///      snapshot is a gain that somebody who saw it on HyperCore would share without having risked anything.
     function _depositsClosed() internal view returns (bool) {
-        if (pauseFlags != 0) return true;
+        if (pauseFlags != 0 || pendingHedge.delta != 0) return true;
         // as the account is: during a margin move the vault is paused
         (HyperCoreGateway.Basis basis, uint256 core,, uint64 px) = _onCore();
         return basis != HyperCoreGateway.Basis.Fresh || _holdings(core, px) < coreMargin + 2 * lockedGain();
@@ -273,12 +275,15 @@ contract Seiz3VaultRemote is
     }
 
     /// @notice USDC available to instant withdrawals right now. Queued LPs are paid first.
+    ///         0 while something is open: the share price is as old as the gateway's last snapshot, and HyperCore is
+    ///         public, so an LP could leave ahead of a loss at the cost of the others. Such exits go through the queue.
     function instantLiquidity() public view returns (uint256) {
-        return Math.saturatingSub(_freeIdle(), _owedToQueue());
+        return _exposed() ? 0 : Math.saturatingSub(_freeIdle(), _owedToQueue());
     }
 
-    /// @notice Redeem now if idle USDC covers it; otherwise lock the shares in the queue. Queued shares stay in
-    ///         `totalSupply`, so they keep sharing gains and losses until `claimQueued` prices and pays them.
+    /// @notice Redeem now if nothing is open and idle USDC covers it; otherwise lock the shares in the queue, where
+    ///         `claimQueued` pays them at the share price of now or a lower one. Queued shares stay in `totalSupply`:
+    ///         they still share losses, and give up what they gain from here on.
     function requestWithdraw(uint256 shares) external nonReentrant {
         if (previewRedeem(shares) == 0) revert ZeroAmount(); // a hundred of these would block the LP's later claims
         if (shares > balanceOf(msg.sender)) revert ExceedsBalance();
@@ -290,21 +295,28 @@ contract Seiz3VaultRemote is
         _transfer(msg.sender, address(this), shares);
         queued[msg.sender] += shares;
         queuedShares += shares;
-        _queue.join(msg.sender, shares);
+        _queue.join(msg.sender, shares, previewRedeem(WithdrawQueueLib.PRICE_UNIT), gateway);
         emit WithdrawQueued(msg.sender, shares);
     }
 
     /// @notice Pay out as much of the caller's queue as free idle USDC allows once everyone who asked earlier is
-    ///         covered, at the current share price.
+    ///         covered, at the share price of each request or the current one, whichever is lower. While something is
+    ///         open, a request waits for a snapshot from after it (a heartbeat of the relayer, as a rule).
+    /// @dev What the shares gained in the queue is left to the LPs who stay. It vests like every other gain, so a claim
+    ///      doesn't move the share price.
     function claimQueued() external nonReentrant {
-        if (queued[msg.sender] == 0) revert NothingToClaim();
-
         // the most shares that redeem for no more than the free USDC: one more would be worth over it
         uint256 funded = _convertToShares(_freeIdle() + 1, Math.Rounding.Ceil) - 1;
-        uint256 shares = _queue.claim(msg.sender, queuedShares, funded);
-        uint256 assets = previewRedeem(shares);
+        (uint256 shares, uint256 assets) = _queue.claim(
+            msg.sender,
+            queuedShares,
+            funded,
+            previewRedeem(WithdrawQueueLib.PRICE_UNIT),
+            _exposed() ? gateway : HyperCoreGateway(address(0)) // with nothing open, no snapshot can lower the price
+        );
         if (assets == 0) revert NothingToClaim();
 
+        _bookTrade(previewRedeem(shares), assets);
         queued[msg.sender] -= shares;
         queuedShares -= shares;
         _burn(address(this), shares);
@@ -803,6 +815,12 @@ contract Seiz3VaultRemote is
         bool exposed = inventory != 0 || pendingHedge.delta != 0;
         uint256 reserve = exposed ? risk.get().withdrawReserve : 0;
         return idle > reserve ? idle - reserve : 0;
+    }
+
+    /// @dev Whether something is open that the next snapshot can show a loss on: stock, or an order in flight. Stock under
+    ///      one Core size unit doesn't count: it can stay for long, and is worth too little to leave ahead of.
+    function _exposed() internal view returns (bool) {
+        return _target() != 0 || pendingHedge.delta != 0;
     }
 
     /// @dev What the shares in the withdrawal queue are worth now. That USDC pays LPs, not for stock.

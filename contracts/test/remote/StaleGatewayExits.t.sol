@@ -13,13 +13,14 @@ import {RemoteBase} from "./RemoteBase.sol";
 ///         been silent for `maxStateAge`, no LP could leave, whatever USDC the vault held, until it spoke again.
 ///         Now a vault with nothing open pays as always, however long the silence. With stock or a short open nobody can
 ///         tell what the shares are worth: the exits close, `maxWithdraw` and `maxRedeem` say so, and after `GONE_AFTER`
-///         they open again at a price that leaves the stock out.
+///         the queue pays again, at a price that leaves the stock out and without waiting for a snapshot (finding 26).
 /// @dev Two LPs, half of the vault each. `lp2` asked for all of it while a part was stock, so it waits in the queue; `lp`
 ///      deposited after that, so there is USDC for both of them. Amounts and prices come from the setup and the contracts.
 contract StaleGatewayExitsTest is RemoteBase {
     uint256 internal constant UNIT = 10 ** (18 - SZ_DEC); // one Core size unit in NVDAx
 
     address internal lp2 = makeAddr("lp2");
+    uint256 internal asked; // what `lp2`'s shares were worth when it joined the queue: it gets no more for them
 
     // ─── nothing open: the age doesn't matter ─────────────────────────────
 
@@ -32,7 +33,7 @@ contract StaleGatewayExitsTest is RemoteBase {
         _sellOut();
         _wait(vault.GAIN_VESTING());
         uint256 worth = _worth(lp);
-        uint256 worth2 = vault.convertToAssets(vault.queued(lp2));
+        uint256 worth2 = Math.min(vault.convertToAssets(vault.queued(lp2)), asked);
         uint256 most = vault.maxWithdraw(lp);
         uint256 rest = vault.inventory(); // the last sale may have taken it along
         uint256 held = rest == 0 ? 0 : risk.get().withdrawReserve + Units.value(rest, CRASH_PX);
@@ -88,8 +89,8 @@ contract StaleGatewayExitsTest is RemoteBase {
 
         _relayNow();
         assertGe(_worth(lp), worth, "one snapshot and they pay again, at the full price");
-        assertGt(_redeemMax(lp), 0);
         assertGt(_claim(lp2), 0);
+        assertGt(_exit(lp, vault.balanceOf(lp)), 0);
     }
 
     function test_stock_opensTheExitsTheSecondTheRelayerCountsAsGone() public {
@@ -97,7 +98,7 @@ contract StaleGatewayExitsTest is RemoteBase {
         _nextBlock(gateway.GONE_AFTER());
         _assertClosed();
         _nextBlock(1);
-        assertGt(vault.maxRedeem(lp), 0);
+        assertGt(_leave(lp, vault.balanceOf(lp)), 0);
     }
 
     /// The last sale's buy-back never reached HyperCore, as far as the vault knows: no stock, but a short is open.
@@ -107,13 +108,14 @@ contract StaleGatewayExitsTest is RemoteBase {
         _silence(silence, _maxAge(), gateway.GONE_AFTER());
         _assertClosed();
         _silence(silence, gateway.GONE_AFTER(), 3650 days);
-        assertGt(vault.maxRedeem(lp), 0);
+        assertGt(_leave(lp, vault.balanceOf(lp)), 0);
     }
 
     // ─── the relayer is gone: out at the floor ────────────────────────────
 
-    /// Every way out works, and pays the LP's part of the USDC here and of what the hedge had earned or lost, nothing for
-    /// the stock. That is all it leaves behind: at the last price known, its part of the stock.
+    /// The queue pays without a snapshot, however an LP splits its exit: its part of the USDC here and of what the hedge
+    /// had earned or lost, nothing for the stock. That is all it leaves behind: at the last price known, its part of the
+    /// stock.
     function testFuzz_gone_paysEverythingButTheStock(uint256 silence, uint256 lastPx) public {
         _start(SEIZE);
         _setPrice(bound(lastPx, CRASH_PX / 2, 2 * CRASH_PX)); // the hedge has a result, one way or the other
@@ -126,12 +128,9 @@ contract StaleGatewayExitsTest is RemoteBase {
 
         uint256 price = _worth(lp);
         uint256 quarter = vault.balanceOf(lp) / 4;
-        vm.startPrank(lp);
-        uint256 out = vault.redeem(quarter, lp, lp);
-        vault.withdraw(out, lp, lp);
-        vault.requestWithdraw(quarter);
-        vm.stopPrank();
-        assertApproxEqAbs(usdc.balanceOf(lp), 3 * (price / 4), 5, "three ways out, one price");
+        assertEq(vault.maxRedeem(lp), 0, "through the queue only");
+        assertApproxEqAbs(_leave(lp, quarter), price / 4, 2);
+        assertApproxEqAbs(_leave(lp, 2 * quarter), price / 2, 3, "the same price again");
         assertGt(_claim(lp2), 0, "and the queue is paid too");
         assertApproxEqAbs(_worth(lp), price / 4, 5, "it is the same for whoever leaves last");
     }
@@ -157,9 +156,7 @@ contract StaleGatewayExitsTest is RemoteBase {
         uint256 stayed = vault.convertToAssets(vault.queued(lp2));
         vm.revertToState(before);
 
-        uint256 shares = bound(part, 1, vault.maxRedeem(lp));
-        vm.prank(lp);
-        vault.redeem(shares, lp, lp);
+        assertGt(_leave(lp, bound(part, vault.previewWithdraw(1), vault.balanceOf(lp))), 0);
         _relayNow();
         assertGe(vault.convertToAssets(vault.queued(lp2)) + 1, stayed);
     }
@@ -179,7 +176,7 @@ contract StaleGatewayExitsTest is RemoteBase {
         uint256 stayed = vault.convertToAssets(vault.queued(lp2));
         vm.revertToState(before);
 
-        _redeemMax(lp);
+        assertGt(_leave(lp, vault.balanceOf(lp)), 0);
         _relayNow();
         uint256 most = live > CRASH_PX ? Units.value(chunk, live - CRASH_PX) : 0;
         assertGe(vault.convertToAssets(vault.queued(lp2)) + most + 1, stayed);
@@ -256,7 +253,7 @@ contract StaleGatewayExitsTest is RemoteBase {
         _relayNow();
         _silence(silence, stock ? gateway.GONE_AFTER() : _maxAge(), 3650 days);
         assertApproxEqAbs(vault.totalAssets(), price, 1);
-        assertGt(_redeemMax(lp), 0);
+        assertGt(_leave(lp, vault.balanceOf(lp)), 0);
 
         price = vault.convertToAssets(1e18);
         core.forceDexBalance(hedge, to);
@@ -291,11 +288,12 @@ contract StaleGatewayExitsTest is RemoteBase {
         uint256 all = vault.balanceOf(lp);
         vm.prank(lp);
         vault.transfer(lp2, all);
+        asked = vault.previewRedeem(all);
         vm.prank(lp2);
         vault.requestWithdraw(all);
         assertEq(vault.queued(lp2), all, "setup: more than the vault can pay");
         _deposit(lp, LP_DEPOSIT);
-        assertGt(vault.instantLiquidity(), 0, "setup: USDC to spare");
+        assertGt(usdc.balanceOf(address(vault)), risk.get().withdrawReserve + asked, "setup: USDC to spare");
     }
 
     /// @dev Unwind until less than one Core size unit of stock and no short are left.
@@ -364,6 +362,16 @@ contract StaleGatewayExitsTest is RemoteBase {
 
     function _maxAge() internal view returns (uint256) {
         return gateway.maxStateAge();
+    }
+
+    /// @dev Out in one block, with no snapshot in between: at once, or through the queue where that is the only way.
+    function _leave(address who, uint256 shares) internal returns (uint256) {
+        uint256 before = usdc.balanceOf(who);
+        vm.startPrank(who);
+        vault.requestWithdraw(shares);
+        if (vault.queued(who) != 0) vault.claimQueued();
+        vm.stopPrank();
+        return usdc.balanceOf(who) - before;
     }
 
     function _redeemMax(address who) internal returns (uint256) {

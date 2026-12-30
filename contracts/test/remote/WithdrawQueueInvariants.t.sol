@@ -137,6 +137,7 @@ contract WithdrawQueueInvariantsTest is RemoteBase {
     function _claim(address who) internal {
         uint256 before = vault.queued(who);
         if (before == 0) return;
+        _post(gateway.executedNonce()); // nothing is paid on a snapshot from before the request (audit finding 26)
         uint256 free = Math.saturatingSub(usdc.balanceOf(address(vault)), risk.get().withdrawReserve);
         uint256 cash = usdc.balanceOf(who);
         uint256 due = _due(who, _payable(free));

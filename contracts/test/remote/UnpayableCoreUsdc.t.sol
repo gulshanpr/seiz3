@@ -239,8 +239,7 @@ contract UnpayableCoreUsdcTest is RemoteBase {
         vault.unwindStep();
         (uint256 capacity,,,) = hook.quote();
         assertEq(capacity, 0, "the hook sells nothing either");
-        vm.prank(lp2);
-        assertGe(vault.redeem(other, lp2, lp2), LP_DEPOSIT - 1);
+        assertGe(_exit(lp2, other), LP_DEPOSIT - 1);
     }
 
     /// The operator can't leave with the LPs' gain. It can once it has paid them.

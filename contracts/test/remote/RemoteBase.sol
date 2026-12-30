@@ -260,6 +260,20 @@ abstract contract RemoteBase is Test {
         vm.stopPrank();
     }
 
+    /// @dev Shares for USDC, at the share price of now: ask, and claim once the relayer has reported. While the vault has
+    ///      something open there is no quicker way out.
+    function _exit(address who, uint256 shares) internal returns (uint256 out) {
+        uint256 before = usdc.balanceOf(who);
+        vm.prank(who);
+        vault.requestWithdraw(shares);
+        if (vault.queued(who) != 0) {
+            _relay();
+            vm.prank(who);
+            vault.claimQueued();
+        }
+        out = usdc.balanceOf(who) - before;
+    }
+
     function _mintNvdax(address to, uint256 amount) internal {
         vm.prank(owner);
         nvdax.mint(to, amount);

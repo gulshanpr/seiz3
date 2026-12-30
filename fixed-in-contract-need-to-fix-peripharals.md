@@ -29,10 +29,19 @@ Came up with audit finding 25 (retries past the 255th reused one order id). The 
 
 ## The vault card doesn't say when a queued withdrawal can be claimed
 
-Came up with audit finding 06 (a late LP claims before earlier queued LPs).
+Came up with audit finding 06 (a late LP claims before earlier queued LPs) and again with 26 (an LP leaves before a loss is posted).
 
 - **Problem:** the queue is now paid in order, so an LP can have a queued withdrawal, see USDC in the vault and still have to wait for the LPs in front. [`VaultCard`](packages/web/src/components/try/VaultCard.tsx#L58) shows "Claim queued" all the same, and pressing it only says "This would fail on-chain (NothingToClaim)". Nothing is sent, so it costs no gas.
-- **To do:** simulate `claimQueued` for the connected wallet. While it reverts with `NothingToClaim`, disable the button and say that earlier requests are paid first.
+- **Since finding 26 also:** while the vault holds stock every withdrawal is queued, and a claim fails the same way until the next snapshot is in, about 10 seconds. The card's note is wrong too: it says a queued withdrawal "is paid at the share price of the day you claim", but it is paid that price or the one at the request, whichever is lower. And while an order is on its way to HyperCore, "Deposit" fails with `ERC4626ExceededMaxDeposit`.
+- **To do:** simulate `claimQueued` for the connected wallet. While it reverts with `NothingToClaim`, disable the button and say that the payout waits for the next price update and for earlier requests. Change the note to say that the price can only go down from the request on, and that the shares stop earning. "Vault cash for withdrawals" shows 0 while there is stock: say why. Disable "Deposit" while `maxDeposit` is 0, and say that the vault is placing its hedge.
+
+## The pool bot can't refill itself while the vault holds stock
+
+Came up with audit finding 26 (an LP leaves before a loss is posted).
+
+- **Problem:** when the deployer runs low on USDC, the pool bot redeems some of its vault shares. The vault now pays nothing at once while it holds stock or has an order in flight. The bot reads `instantLiquidity()` as 0 then, logs "refill the deployer by hand" and tries again next round. It works again once the stock is sold. No funds at risk.
+- **Cause:** [`recycleFromVault`](packages/bots/src/evmBots.ts#L86) only knows withdrawals that are paid at once.
+- **To do:** say in the log that it waits for the vault to sell its stock. If that takes too long in practice, let the bot queue the shares and call `claimQueued` in a later round.
 
 ## The operations list misses a buy-back that sells nothing
 
@@ -48,7 +57,7 @@ Came up with audit finding 09 (two sales leave a short twice the allowed drift).
 Came up with audit finding 10 (the gateway settles an order against an old position). That fix didn't cause it: the old gateway does the same. Unlike most other entries, the fix belongs in the contracts. It can't happen while CRE is off, as on the live stack. Fix it before turning CRE on.
 
 - **Problem:** CRE reads the position before HyperCore fills the short, but its report lands after the relayer's acknowledgement. If the relayer's HyperCore clock is also a second or more behind CRE's, the gateway takes the old position as the newer one, and `syncHedge` sends the short again.
-- **Cause:** [`_post`](contracts/src/remote/HyperCoreGateway.sol#L195) compares the two sources by time alone, and their clocks can differ. [`syncHedge`](contracts/src/remote/Seiz3VaultRemote.sol#L367) checks `settled()` only while an order is pending, so a report that lands after the short is confirmed does the same harm.
+- **Cause:** [`_post`](contracts/src/remote/HyperCoreGateway.sol#L195) compares the two sources by time alone, and their clocks can differ. [`syncHedge`](contracts/src/remote/Seiz3VaultRemote.sol#L379) checks `settled()` only while an order is pending, so a report that lands after the short is confirmed does the same harm.
 - **Checked:** in Foundry tests on 2026-12-30, with the relayer's clock one second behind, a liquidation of 40 NVDA ended with a short of 80, whether the report landed before or after the sync. With equal clocks it stayed at 40.
 - **To do:** in `_post`, ignore a CRE report unless its time is at least a few seconds after the last acknowledgement (`executedAt`). A trial with 10 seconds stopped both cases, and the other contract tests still passed. The margin has to be larger than the clocks can differ, so measure that first. Letting only the relayer's snapshots settle orders is not enough: it misses the report that lands after the sync. Check that the margin also covers the audit's lead "A DON snapshot can mix one node's time with another node's position". Start with a failing test for both cases.
 - **Until then:** keep CRE off for the gateway (`scripts/base-stack.sh sepolia cre-forwarder off`).
@@ -127,7 +136,7 @@ What is left of audit finding 21 (a depositor takes a part of a margin top-up). 
 - **Problem:** if the operator sends margin to the hedge account without a word, the next snapshot counts it as the hedge's gain, and whoever deposited just before takes a part. When margin is taken out that way, the LPs pay for it. Only the operator can cause it, by skipping a step.
 - **Cause:** all the vault sees is a balance that has changed. It can't tell who changed it.
 - **Checked:** `test_topUp_withoutStartMarginMove_isTheLps` in `MarginTopUpCapture.t.sol`.
-- **To do:** let the bots raise an alert when [`usdcHeld`](contracts/src/remote/HyperCoreGateway.sol#L312)'s cash changes by more than a few USDC while the position stays the same and no margin move is under way.
+- **To do:** let the bots raise an alert when [`usdcHeld`](contracts/src/remote/HyperCoreGateway.sol#L327)'s cash changes by more than a few USDC while the position stays the same and no margin move is under way.
 - **Until then:** move margin only with the script. It needs the new vault: the one that is live has no `startMarginMove`.
 
 ## The new `activate` hasn't run on Base Sepolia yet
@@ -143,7 +152,7 @@ Came up with audit finding 15 too. The live vault was activated with the old cod
 Came up with audit finding 20 (liquidation before activation), and is a lead in the audit report ("Two vaults can share one hedge account"). Fixed in `scripts/base-stack.sh <net> activate`, which refuses. What is left is in the contracts: `activateCore` called by hand doesn't check.
 
 - **Problem:** every deploy uses the same hedge account. If an earlier vault's short is still open there at activation, the new LPs carry what it earns or loses, without any stock against it, until somebody calls `syncHedge`.
-- **Cause:** [`activateCore`](contracts/src/remote/Seiz3VaultRemote.sol#L543) checks the account's balance, not its position.
+- **Cause:** [`activateCore`](contracts/src/remote/Seiz3VaultRemote.sol#L555) checks the account's balance, not its position.
 - **Checked:** in a Foundry test on 2026-12-31, with 40 NVDA left short, a price drop of 10% raised `totalAssets` from 100,000 to 100,782 USDC. A rise costs the LPs as much. The script was checked on a local stack with the real relayer: it refused, a stranger closed the short through the new vault, and then it activated. The live hedge account had no position on 2026-12-31.
 - **To do:** in `activateCore`, `if (_shortNotional(_shortOnCore(), _corePxUsdc(_oraclePx())) >= MIN_LIQUIDATION) revert HedgeDrift();`. It took 45 bytes on top of 22, and there are 85 left (see "The vault is close to the contract size limit").
 - **Until then:** activate only with the script.
@@ -165,7 +174,7 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 Came up with audit finding 17 (`syncHedge` clears the margin pause by itself). It belongs in the contracts: the open finding 28. Finding 22 is fixed: `marginShortfall` counts stock without a short, so the alert below says the right amount and the keeper doesn't sync for nothing.
 
 - **Problem:** when HyperCore closes the short for lack of margin and the account can't carry a new one, the vault now stays paused with nothing in flight. Selling the stock would be the way out, but `unwindStep` and the hook refuse it. The only way out today is more margin.
-- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L691) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L212) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
+- **Cause:** [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L703) and the hook's [`_capacity`](contracts/src/remote/Seiz3HookRemote.sol#L212) refuse a short that is too small as well as one that is too big. The keeper simulates `unwindStep` on every tick meanwhile. It reverts, nothing is sent, and the breaker doesn't count it.
 - **For 28:** make both checks one-sided, `if (gap > int64(room)) revert HedgeDrift();` in the vault and the same in the hook. Five tests expect the old rule and have to change: `test_unwind_neverSellsStockTheShortDoesNotCover`, two in `UnwindDrift.t.sol` and two in `HookFillDrift.t.sol`.
 - **Checked:** in a Foundry fuzz test on 2026-12-31 with this change on top of 22, the keeper's rule sold all the bare stock, one step per tick, and the vault opened again.
 - **Until then:** top up with `scripts/base-stack.sh <net> margin <usdc>`. The bots' low-margin alert says how much is missing. Send at least that: with less, the vault may still send the short, but it stays paused.
@@ -177,15 +186,15 @@ Came up with audit finding 22 (the margin view reports no shortfall while the va
 - **Problem:** `marginTarget()` is the margin for one more liquidation at the cap, on top of the stock. A liquidation counts the short instead. With the short up to `maxUnhedged` over the stock, an account funded to exactly `marginTarget()` is refused a liquidation at the cap (`LowMargin`).
 - **Checked:** in a Foundry test on 2026-12-31 at the default settings, 170 USDC were missing, for a short 2 NVDA over the stock. It ends with the next unwind, which buys that part back.
 - **Why it isn't in 22:** the keeper's [`carriedShort`](packages/keeper/src/riskCalc.ts#L270) divides by `marginTarget` and counts the stock itself. With only the vault changed, it would size liquidations too small.
-- **To do:** price [`marginTarget`](contracts/src/remote/Seiz3VaultRemote.sol#L504) by the vault's `_shortToCarry`, as `marginShortfall` is, and make `carriedShort` use the same short. The two have to go live together.
+- **To do:** price [`marginTarget`](contracts/src/remote/Seiz3VaultRemote.sol#L516) by the vault's `_shortToCarry`, as `marginShortfall` is, and make `carriedShort` use the same short. The two have to go live together.
 
 ## An LP who queues and never claims costs the others part of their gains
 
 Came up with audit finding 16 too. This one belongs in the contracts, with a small change in the keeper and the web app. No deposits at risk.
 
-- **Problem:** what a queued LP is owed is set aside until it claims, and its shares keep earning meanwhile. If it never claims, its USDC buys no stock, but it still takes its part of every gain.
-- **Cause:** only the LP itself can call [`claimQueued`](contracts/src/remote/Seiz3VaultRemote.sol#L299).
-- **Checked:** in Foundry tests on 2026-12-30, with half of the shares queued and enough USDC to pay them. The other LPs earned 539 USDC from two liquidations, and 1,079 from the same two when the queued LP claimed first. It isn't worth doing on purpose: the LP earned 539 too, and 1,618 if it hadn't queued at all, because the vault could then take six. Nobody can join the queue while the vault has USDC to spare.
+- **Problem:** what a queued LP is owed is set aside until it claims. If it never claims, its USDC buys no stock, but its shares still take their part of every gain. Since finding 26's fix that part goes to the other LPs, but only once the LP claims.
+- **Cause:** only the LP itself can call [`claimQueued`](contracts/src/remote/Seiz3VaultRemote.sol#L307).
+- **Checked:** in Foundry tests on 2026-12-30, with half of the shares queued and enough USDC to pay them. The other LPs earned 539 USDC from two liquidations, and 1,079 from the same two when the queued LP claimed first. It isn't worth doing on purpose: since finding 26's fix a queued LP earns nothing, and it would have earned 1,618 if it hadn't queued at all, because the vault could then take six. While the vault holds stock any LP can join the queue, also with USDC to spare.
 - **To do:** let anyone claim for an LP, `claimQueued(address lp)`, which still pays only that LP, and have the keeper call it once there is USDC for the queue. The web app's [claim button](packages/web/src/components/try/VaultCard.tsx#L62) then passes the wallet's address. It takes 53 bytes of the vault (see the next entry).
 - **Decide first:** whether a stranger may choose when a queued LP is paid. See [the improvement notes](improvement-notes.md).
 
@@ -193,7 +202,7 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 
 Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything now.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 85 left with the fixes up to 23, measured on 2026-12-31. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them. On their own, 28 gave 18 back and 25 gave 23. 26 and 27 still might need some.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 77 left with the fixes up to 26, measured on 2026-12-31. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them. On its own, 28 gave 18 back. 27 still might need some.
 - **To do when a fix doesn't fit:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
 
@@ -226,7 +235,7 @@ Found while checking finding 19 on 2026-12-31. Nothing to fix in the code.
 
 Came up with audit finding 23 (a stopped relayer blocks every LP exit). The contracts are fixed; this is about what an LP sees during an outage while the vault holds stock.
 
-- **Problem:** for the first day the vault has no share price then. The `/try` page [reads everything in one call](packages/web/src/lib/me.ts#L103) that fails as a whole, so it shows nothing, not even the wallet's balances. The dashboard shows a TVL and a share price of 0, because the API [turns a missing `totalAssets` into 0](packages/api/src/collector.ts#L171). After a day the vault has a price again, but one without the stock, and [`VaultCard`](packages/web/src/components/try/VaultCard.tsx#L54) sells at it without a word: "Withdraw all" then leaves the LP's part of the stock to the others.
+- **Problem:** for the first day the vault has no share price then. The `/try` page [reads everything in one call](packages/web/src/lib/me.ts#L103) that fails as a whole, so it shows nothing, not even the wallet's balances. The dashboard shows a TVL and a share price of 0, because the API [turns a missing `totalAssets` into 0](packages/api/src/collector.ts#L171). After a day the vault has a price again, but one without the stock, and [`VaultCard`](packages/web/src/components/try/VaultCard.tsx#L54) sells at it without a word: "Withdraw all" then leaves the LP's part of the stock to the others. Since finding 26 it only queues the shares, and "Claim queued" pays them. But the request alone settles it: the LP gets no more than the price at the request, even if the relayer is back before it claims.
 - **To do:** read `valuation(stock)` on the gateway, with the vault's `inventory()` in Core size units. On `None` (0), say that withdrawals are closed until the relayer is back, and for a day at most. On `Floor` (3), say what the LP would leave behind and ask before sending. In the API, send no share price instead of 0. Gateways deployed before this fix don't have `valuation`, so change it together with the redeploy, and before anyone else's money goes in: without the warning an LP can lose its part of the stock with one click.
 - **Until then:** while the relayer is down and the vault holds stock, don't withdraw on `/try`. Wait for the relayer.
 

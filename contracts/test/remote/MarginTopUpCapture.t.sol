@@ -143,8 +143,7 @@ contract MarginTopUpCaptureTest is RemoteBase {
 
         _start(MOVED, true);
         _setPrice(_anyPx(px));
-        vm.prank(attacker);
-        uint256 during = vault.redeem(shares, attacker, attacker);
+        uint256 during = _exit(attacker, shares);
         core.forceDexBalance(hedge, core.dexBalance(hedge, DEX) + MOVED);
         _post(gateway.executedNonce());
         assertTrue(_tryToUnpause());

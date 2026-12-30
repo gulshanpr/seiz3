@@ -121,9 +121,7 @@ contract LiquidationBeforeActivationTest is UnactivatedVault {
         uint256 worth = _worth(early);
 
         _setPrice(_boundPx(px));
-        uint256 shares = vault.balanceOf(early);
-        vm.prank(early);
-        assertApproxEqAbs(vault.redeem(shares, early, early), worth, 1, "the early LP takes nothing along");
+        assertApproxEqAbs(_exit(early, vault.balanceOf(early)), worth, 1, "the early LP takes nothing along");
         assertApproxEqAbs(_worth(late), worth, 1, "and leaves nothing behind");
     }
 

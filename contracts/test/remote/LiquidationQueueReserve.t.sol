@@ -37,6 +37,7 @@ contract LiquidationQueueReserveTest is LiquidationQueueBase {
             _liquidateRisky(sizes[i]);
         }
 
+        _post(gateway.executedNonce());
         assertApproxEqAbs(_claim(lp), free, ROUNDING, "it is all still there for the LP");
     }
 

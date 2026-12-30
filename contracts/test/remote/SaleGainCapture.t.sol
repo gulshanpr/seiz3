@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
 import {IMorpho} from "@morpho-blue/interfaces/IMorpho.sol";
 import {IMorphoFlashLoanCallback} from "@morpho-blue/interfaces/IMorphoCallbacks.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
@@ -17,6 +18,7 @@ import {RemoteBase} from "./RemoteBase.sol";
 
 /// @notice The attack as one call: flash-borrow USDC from Morpho (no fee), deposit it into the vault, make the vault sell
 ///         stock over the oracle price, redeem, repay. It needs no role, and no money unless it buys the stock itself.
+///         Since finding 26 it can't redeem in the same transaction, so it also tries with money of its own.
 contract FlashLoanSale is IMorphoFlashLoanCallback {
     IMorpho internal immutable morpho;
     Seiz3VaultRemote internal immutable vault;
@@ -39,15 +41,30 @@ contract FlashLoanSale is IMorphoFlashLoanCallback {
 
     function onMorphoFlashLoan(uint256 loan, bytes calldata data) external {
         uint256 nvdaxOut = abi.decode(data, (uint256));
-        usdc.approve(address(vault), loan);
-        uint256 shares = vault.deposit(loan, address(this));
-        if (nvdaxOut == 0) vault.unwindStep();
-        else _buy(nvdaxOut);
+        uint256 shares = _depositAndSell(nvdaxOut, loan);
         vault.redeem(shares, address(this), address(this));
         usdc.approve(address(morpho), loan);
     }
 
-    function _buy(uint256 nvdaxOut) internal {
+    /// @notice The same with `capital` of its own: everything but the payment, which `leave` collects.
+    function runWithOwn(uint256 nvdaxOut, uint256 capital) external {
+        vault.requestWithdraw(_depositAndSell(nvdaxOut, capital));
+    }
+
+    /// @notice Collect it, and hand `capital` back to where it came from.
+    function leave(uint256 capital) external {
+        vault.claimQueued();
+        usdc.transfer(msg.sender, capital);
+    }
+
+    function _depositAndSell(uint256 nvdaxOut, uint256 assets) internal returns (uint256 shares) {
+        usdc.approve(address(vault), assets);
+        shares = vault.deposit(assets, address(this));
+        if (nvdaxOut == 0) vault.unwindStep();
+        else buy(nvdaxOut);
+    }
+
+    function buy(uint256 nvdaxOut) public {
         bool zeroForOne = !vault.nvdaxIsCurrency0();
         usdc.approve(address(router), type(uint256).max);
         router.swap(
@@ -85,17 +102,31 @@ contract SaleGainCaptureTest is RemoteBase {
 
     // ─── nobody takes a gain, or dodges a loss, by timing a sale ──────────
 
+    /// With stock left, or its buy-back on the way, nobody leaves in the transaction they came in.
+    function test_flashLoan_cantLeaveInTimeToRepay() public {
+        uint256 loan = usdc.balanceOf(address(morpho));
+        vm.expectPartialRevert(ERC4626.ERC4626ExceededMaxRedeem.selector);
+        attacker.run(CHUNK, loan);
+
+        (, uint256 ask,,) = hook.quote();
+        _alignPool(ask * 10_005 / 10_000);
+        vm.expectPartialRevert(ERC4626.ERC4626ExceededMaxRedeem.selector);
+        attacker.run(0, loan);
+    }
+
     /// The hook's after-hours premium is there to pay for buying the short back.
     function test_buyer_paysTheWholePremium() public {
         uint256 lpBefore = _worth(lp);
         uint256 locked = vault.lockedGain();
 
-        attacker.run(CHUNK, usdc.balanceOf(address(morpho)));
+        uint256 capital = usdc.balanceOf(address(morpho)); // as much as a flash loan would bring
+        _sellAround(CHUNK, capital);
+        assertEq(vault.lockedGain(), locked + PREMIUM, "the premium is still in the vault");
+        _leave(capital);
 
         uint256 paid = PURSE - usdc.balanceOf(address(attacker));
         assertEq(nvdax.balanceOf(address(attacker)), CHUNK);
-        assertGe(paid, Units.value(CHUNK, CRASH_PX) + PREMIUM, "a flash loan gets the buyer nothing back");
-        assertEq(vault.lockedGain(), locked + PREMIUM, "the premium is still in the vault");
+        assertGe(paid, Units.value(CHUNK, CRASH_PX) + PREMIUM, "a deposit gets the buyer nothing back");
 
         _wait(vault.GAIN_VESTING());
         assertApproxEqAbs(_worth(lp) - lpBefore, locked + PREMIUM, 2, "and goes to the LP who holds the stock");
@@ -110,39 +141,44 @@ contract SaleGainCaptureTest is RemoteBase {
         uint256 locked = vault.lockedGain();
         uint256 lpBefore = _worth(lp);
 
-        attacker.run(0, usdc.balanceOf(address(morpho)));
+        uint256 capital = usdc.balanceOf(address(morpho));
+        _sellAround(0, capital);
 
-        uint256 gain = usdc.balanceOf(address(vault)) - idle - Units.value(CHUNK, CRASH_PX);
+        uint256 gain = usdc.balanceOf(address(vault)) - capital - idle - Units.value(CHUNK, CRASH_PX);
         assertGt(gain, 2.9e6, "the vault sold 390.86 USDC of stock for 393.76");
-        assertLe(usdc.balanceOf(address(attacker)), PURSE, "the caller gets none of it");
         assertApproxEqAbs(vault.lockedGain(), locked + gain, 1);
         assertApproxEqAbs(_worth(lp), lpBefore, 1, "it isn't in the share price yet");
+        _leave(capital);
+        assertLe(usdc.balanceOf(address(attacker)), PURSE, "the caller gets none of it");
     }
 
-    /// The mirror image, with the pool under the oracle: an LP leaves, makes the vault sell at a loss, and comes back in
-    /// the same transaction. The locked discount pays for the loss, so there is nothing to step around.
+    /// The mirror image, with the pool under the oracle: an LP leaves, makes the vault sell at a loss, and comes back once
+    /// the vault takes deposits again. The locked discount pays for the loss, so there is nothing to step around.
     function test_lp_cannotStepAroundAnUnwindsLoss() public {
         _alignPool(CRASH_PX * 9960 / 10_000);
-        uint256 shares = _deposit(whale, vault.totalAssets()); // half of the vault
+        uint256 out = _exit(whale, _deposit(whale, vault.totalAssets())); // with half of the vault
         uint256 idle = usdc.balanceOf(address(vault));
         uint256 locked = vault.lockedGain();
         uint256 lpBefore = _worth(lp);
 
-        vm.startPrank(whale);
-        uint256 out = vault.redeem(shares, whale, whale);
+        vm.prank(whale);
         vault.unwindStep();
-        usdc.approve(address(vault), out);
-        vault.deposit(out, whale);
-        vm.stopPrank();
+        assertEq(vault.maxDeposit(whale), 0, "not before the buy-back shows (finding 26)");
 
         uint256 loss = Units.value(CHUNK, CRASH_PX) - (usdc.balanceOf(address(vault)) - idle);
         assertGt(loss, 2.7e6, "0.4% under the oracle, and the 0.3% pool fee");
         assertApproxEqAbs(vault.lockedGain(), locked - loss, 1);
         assertApproxEqAbs(_worth(lp), lpBefore, 1, "the LP who stayed doesn't pay for the one who stepped out");
+
+        _relay();
+        _sync();
+        lpBefore = _worth(lp);
+        _deposit(whale, out);
+        assertApproxEqAbs(_worth(lp), lpBefore, 1, "nor when it comes back");
     }
 
-    /// Any loan, any size and any premium the hook could charge, with the discount anywhere in its day or past it.
-    function testFuzz_buyer_paysTheWholePremium(uint256 loan, uint256 size, uint256 spreadBps, uint256 age) public {
+    /// Any amount, any size and any premium the hook could charge, with the discount anywhere in its day or past it.
+    function testFuzz_buyer_paysTheWholePremium(uint256 capital, uint256 size, uint256 spreadBps, uint256 age) public {
         _wait(bound(age, 1, 2 days));
         Seiz3HookRemote.Settings memory h = hook.settings();
         h.spreadClosedBps = uint16(bound(spreadBps, 0, 1100)); // the pool is 11.1% over the oracle
@@ -154,30 +190,34 @@ contract SaleGainCaptureTest is RemoteBase {
         uint256 assets = vault.totalAssets();
         uint256 locked = vault.lockedGain();
 
-        attacker.run(size, bound(loan, 1e6, usdc.balanceOf(address(morpho))));
+        capital = bound(capital, 1e6, usdc.balanceOf(address(morpho)));
+        _sellAround(size, capital);
 
         assertEq(vault.inventory(), SEIZE - size);
         uint256 cost = Units.value(size, ask);
-        assertGe(PURSE - usdc.balanceOf(address(attacker)), cost, "no discount on the ask");
         assertApproxEqAbs(vault.lockedGain(), locked + cost - Units.value(size, CRASH_PX), 1, "the premium is locked");
-        assertApproxEqAbs(vault.totalAssets(), assets, 2, "and didn't move the share price");
+        assertApproxEqAbs(vault.totalAssets(), assets + capital, 2, "and didn't move the share price");
+        _leave(capital);
+        assertGe(PURSE - usdc.balanceOf(address(attacker)), cost, "no discount on the ask");
     }
 
-    /// Any loan and any pool price `unwindStep` accepts, over the oracle or under it.
-    function testFuzz_caller_takesNothingOfAnUnwind(uint256 loan, uint256 poolBps, uint256 age) public {
+    /// Any amount and any pool price `unwindStep` accepts, over the oracle or under it.
+    function testFuzz_caller_takesNothingOfAnUnwind(uint256 capital, uint256 poolBps, uint256 age) public {
         _wait(bound(age, 1, 2 days));
         _alignPool(CRASH_PX * bound(poolBps, 9940, 10_149) / 10_000);
         _addLiquidity(_poolDepth(), 1000, "around"); // the lowest of these prices are under the seeded range
         uint256 assets = vault.totalAssets();
 
-        attacker.run(0, bound(loan, 1e6, usdc.balanceOf(address(morpho))));
+        capital = bound(capital, 1e6, usdc.balanceOf(address(morpho)));
+        _sellAround(0, capital);
 
         assertLt(vault.inventory(), SEIZE);
-        assertLe(usdc.balanceOf(address(attacker)), PURSE);
-        assertLe(vault.totalAssets(), assets + 2, "a gain doesn't raise the share price");
+        assertLe(vault.totalAssets(), assets + capital + 2, "a gain doesn't raise the share price");
         if (vault.lockedGain() != 0) {
-            assertGe(vault.totalAssets() + 2, assets, "nor a loss lower it while it is paid for");
+            assertGe(vault.totalAssets() + 2, assets + capital, "nor a loss lower it while it is paid for");
         }
+        _leave(capital);
+        assertLe(usdc.balanceOf(address(attacker)), PURSE);
     }
 
     // ─── it still reaches the LPs ─────────────────────────────────────────
@@ -189,7 +229,7 @@ contract SaleGainCaptureTest is RemoteBase {
 
         vm.expectEmit(address(vault));
         emit ISeiz3Vault.GainLocked(PREMIUM, PREMIUM, vm.getBlockTimestamp() + period);
-        attacker.run(CHUNK, 1e6);
+        attacker.buy(CHUNK);
         assertApproxEqAbs(vault.totalAssets(), before, 1, "the stock leaves at what it was worth");
 
         for (uint256 quarter = 1; quarter <= 4; ++quarter) {
@@ -198,15 +238,15 @@ contract SaleGainCaptureTest is RemoteBase {
         }
     }
 
-    /// The whole position, every chunk bought with a flash loan: a day after the last one the LP has the discount and all
-    /// twenty premiums. (HyperCore's book is at the oracle here; what a buy-back costs comes off this.)
+    /// The whole position, every chunk bought with a deposit around it: a day after the last one the LP has the discount
+    /// and all twenty premiums. (HyperCore's book is at the oracle here; what a buy-back costs comes off this.)
     function test_wholePosition_allPremiumsGoToTheLp() public {
         uint256 lpBefore = _worth(lp);
         uint256 discount = vault.lockedGain();
         usdc.mint(address(attacker), 20 * PURSE);
         for (uint256 i; i < 20; ++i) {
-            attacker.run(CHUNK, usdc.balanceOf(address(morpho)));
-            _relay();
+            _sellAround(CHUNK, 10 * LP_DEPOSIT);
+            _leave(10 * LP_DEPOSIT);
             _sync();
         }
         assertEq(vault.inventory(), 0);
@@ -221,7 +261,7 @@ contract SaleGainCaptureTest is RemoteBase {
         uint256 end = vm.getBlockTimestamp() + vault.GAIN_VESTING(); // at the latest
         _wait(vault.GAIN_VESTING() / 2);
         uint256 locked = vault.lockedGain();
-        attacker.run(_smallestFill(CRASH_PX), 1e6);
+        attacker.buy(_smallestFill(CRASH_PX));
         uint256 premium = vault.lockedGain() - locked;
         assertGt(premium, 0);
 
@@ -265,6 +305,19 @@ contract SaleGainCaptureTest is RemoteBase {
     }
 
     // ─── helpers ──────────────────────────────────────────────────────────
+
+    /// @dev The attacker puts in `capital`, has the vault sell, and asks for its money back, in one transaction.
+    function _sellAround(uint256 nvdaxOut, uint256 capital) internal {
+        usdc.mint(address(attacker), capital);
+        attacker.runWithOwn(nvdaxOut, capital);
+    }
+
+    /// @dev It is paid once the relayer has reported. What it then has over its purse came from the other LPs.
+    function _leave(uint256 capital) internal {
+        _relay();
+        attacker.leave(capital);
+        assertEq(vault.queued(address(attacker)), 0);
+    }
 
     /// @dev What the next `unwindStep` would lose against the oracle.
     function _lossOfAnUnwind() internal returns (uint256 loss) {
