@@ -247,10 +247,14 @@ contract DiscountCaptureTest is RemoteBase {
         assertGe(_worth(lp), left / 2 - 1);
     }
 
-    /// A liquidation alone closes nothing. With a stale snapshot the vault can't compare the two, and says 0 instead of
-    /// reverting (ERC-4626: `maxDeposit` must not revert).
-    function test_deposit_staysOpenAfterALiquidationUntilTheSnapshotIsStale() public {
+    /// A liquidation closes deposits until its short shows, not for as long as the discount vests. With a stale snapshot
+    /// the vault can't compare the two, and says 0 instead of reverting (ERC-4626: `maxDeposit` must not revert).
+    function test_deposit_opensOnceTheShortShowsUntilTheSnapshotIsStale() public {
         _liquidate(SEIZE);
+        assertEq(vault.maxDeposit(whale), 0);
+        _relay();
+        _sync();
+        assertGt(vault.lockedGain(), 0, "setup: still vesting");
         assertEq(vault.maxDeposit(whale), type(uint256).max);
         assertEq(vault.maxMint(whale), type(uint256).max);
 

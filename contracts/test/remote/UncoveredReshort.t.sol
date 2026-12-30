@@ -112,7 +112,7 @@ contract UncoveredReshortTest is RemoteBase {
         _coreCloses(bound(closed, risk.get().maxUnhedged + 1, _stockUnits()), value);
         _syncAs(stranger);
         assertEq(vault.pauseFlags() & vault.PAUSE_MARGIN() != 0, value < required);
-        assertEq(vault.maxDeposit(stranger) == 0, value < required);
+        assertEq(vault.maxDeposit(stranger), 0, "either way: the short can't be sent, or is on its way");
     }
 
     /// @dev HyperCore rejects a new short, and the price ticks up before the retry. The account is under the pause limit

@@ -252,8 +252,10 @@ contract Seiz3VaultRemote is
     ///      is then most of what the LPs have left. It opens again by itself as the gains vest, within a day.
     ///      Closed too if the hedge has lost more than the LPs have: a deposit would only fill that hole.
     ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert.
+    ///      Closed while an order is in flight: until it fills, stock and short don't match, so a price move since the last
+    ///      snapshot is a gain that somebody who saw it on HyperCore would share without having risked anything.
     function _depositsClosed() internal view returns (bool) {
-        if (pauseFlags != 0) return true;
+        if (pauseFlags != 0 || pendingHedge.delta != 0) return true;
         // as the account is: during a margin move the vault is paused
         (HyperCoreGateway.Basis basis, uint256 core,, uint64 px) = _onCore();
         return basis != HyperCoreGateway.Basis.Fresh || _holdings(core, px) < coreMargin + 2 * lockedGain();

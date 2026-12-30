@@ -152,8 +152,8 @@ contract SaleGainCaptureTest is RemoteBase {
         assertLe(usdc.balanceOf(address(attacker)), PURSE, "the caller gets none of it");
     }
 
-    /// The mirror image, with the pool under the oracle: an LP leaves, makes the vault sell at a loss, and comes back.
-    /// The locked discount pays for the loss, so there is nothing to step around.
+    /// The mirror image, with the pool under the oracle: an LP leaves, makes the vault sell at a loss, and comes back once
+    /// the vault takes deposits again. The locked discount pays for the loss, so there is nothing to step around.
     function test_lp_cannotStepAroundAnUnwindsLoss() public {
         _alignPool(CRASH_PX * 9960 / 10_000);
         uint256 out = _exit(whale, _deposit(whale, vault.totalAssets())); // with half of the vault
@@ -161,16 +161,20 @@ contract SaleGainCaptureTest is RemoteBase {
         uint256 locked = vault.lockedGain();
         uint256 lpBefore = _worth(lp);
 
-        vm.startPrank(whale);
+        vm.prank(whale);
         vault.unwindStep();
-        usdc.approve(address(vault), out);
-        vault.deposit(out, whale);
-        vm.stopPrank();
+        assertEq(vault.maxDeposit(whale), 0, "not before the buy-back shows (finding 26)");
 
-        uint256 loss = Units.value(CHUNK, CRASH_PX) - (usdc.balanceOf(address(vault)) - out - idle);
+        uint256 loss = Units.value(CHUNK, CRASH_PX) - (usdc.balanceOf(address(vault)) - idle);
         assertGt(loss, 2.7e6, "0.4% under the oracle, and the 0.3% pool fee");
         assertApproxEqAbs(vault.lockedGain(), locked - loss, 1);
         assertApproxEqAbs(_worth(lp), lpBefore, 1, "the LP who stayed doesn't pay for the one who stepped out");
+
+        _relay();
+        _sync();
+        lpBefore = _worth(lp);
+        _deposit(whale, out);
+        assertApproxEqAbs(_worth(lp), lpBefore, 1, "nor when it comes back");
     }
 
     /// Any amount, any size and any premium the hook could charge, with the discount anywhere in its day or past it.
