@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
 import {Units} from "../../src/libs/Units.sol";
 import {SharePriceInvariantsTest} from "./SharePriceInvariants.t.sol";
 
 /// @notice Audit finding 23 as a rule: whatever happens and however long the relayer is silent in between, `maxWithdraw` and
-///         `maxRedeem` answer, what they say can really leave, and nobody stays locked in for more than `GONE_AFTER`.
+///         `maxRedeem` answer, what they say can really leave, and nobody stays locked in for more than `GONE_AFTER`:
+///         then the queue pays, if nothing else does.
 /// @dev Finding 3's runs, with silences in between. Its rules still hold, so leaving at the floor price moves the share
 ///      price of the others no more than leaving at the normal one.
 contract StaleGatewayInvariantsTest is SharePriceInvariantsTest {
@@ -37,11 +40,22 @@ contract StaleGatewayInvariantsTest is SharePriceInvariantsTest {
         vm.revertToState(before);
     }
 
-    /// @dev With USDC to spare: at a price of zero, or with all of it owed to the queue, there is nothing to leave with.
+    /// @dev All that is over the reserve and what the queue is owed can leave, without a snapshot in between.
     function invariant_nobodyIsLockedInForGood() public {
         uint256 before = vm.snapshotState();
-        vm.warp(uint256(gateway.lastSnapshot().observedAt) + gateway.GONE_AFTER() + 1);
-        assertEq(vault.maxRedeem(lp) == 0, vault.balanceOf(lp) == 0 || vault.instantLiquidity() == 0);
+        vm.warp(Math.max(block.timestamp, uint256(gateway.lastSnapshot().observedAt) + gateway.GONE_AFTER() + 1));
+        uint256 shares = vault.balanceOf(lp);
+        uint256 worth = vault.previewRedeem(shares);
+        uint256 taken = risk.get().withdrawReserve + vault.previewMint(vault.queuedShares());
+        uint256 spare = Math.saturatingSub(usdc.balanceOf(address(vault)), taken);
+        if (worth != 0 && spare > 1) {
+            uint256 had = usdc.balanceOf(lp);
+            vm.startPrank(lp);
+            vault.requestWithdraw(shares);
+            if (vault.queued(lp) != 0) vault.claimQueued();
+            vm.stopPrank();
+            assertGe(usdc.balanceOf(lp) - had + 2, Math.min(worth, spare));
+        }
         vm.revertToState(before);
     }
 

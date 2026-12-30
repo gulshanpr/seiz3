@@ -90,17 +90,17 @@ contract SmallLastShortTest is RemoteBase {
         assertEq(vault.pauseFlags(), 0);
     }
 
-    /// @dev It can stay open for long, and it is worth a few dollars. The reserve is for exposure that matters.
+    /// @dev It can stay open for long, and it is worth a few dollars. The reserve, and the wait for a snapshot, are for
+    ///      exposure that matters.
     function test_itDoesntKeepTheReserveFromTheLps() public {
-        uint256 reserve = risk.get().withdrawReserve;
-        assertGt(reserve, 0, "setup");
+        assertGt(risk.get().withdrawReserve, 0, "setup");
         vault.liquidate(market, borrower, _chunk());
         _settle();
-        assertEq(vault.instantLiquidity(), usdc.balanceOf(address(vault)) - reserve, "held back for the stock");
+        assertEq(vault.instantLiquidity(), 0, "held back for the stock");
 
         _alignPoolAndUnwind();
         assertEq(vault.inventory(), 0, "setup: all sold");
-        assertEq(vault.instantLiquidity(), usdc.balanceOf(address(vault)) - reserve, "and for the order in flight");
+        assertEq(vault.instantLiquidity(), 0, "and for the order in flight");
         core.setFillBps(uint16(10_000 - _tooSmall(CRASH_PX) * 10_000 / _chunk())); // all but a rest too small to close
         _settle();
         assertLt(vault.confirmedShort(), 0, "still open");

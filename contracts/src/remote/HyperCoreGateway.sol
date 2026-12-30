@@ -250,8 +250,23 @@ contract HyperCoreGateway is ReceiverTemplate {
             uint256 short = SignedMath.abs(s.szi) * px; // raw px × size units is USD 6 dec
             bool closed = s.szi == 0 || (px != 0 && short < SMALL_SHORT);
             if (stock == 0 && closed && settled()) basis = Basis.Unchanged;
-            else if (block.timestamp > uint256(s.observedAt) + GONE_AFTER) (basis, px) = (Basis.Floor, 0);
+            else if (gone()) (basis, px) = (Basis.Floor, 0);
         }
+    }
+
+    /// @notice True once no snapshot has come for `GONE_AFTER`. Before the first one the relayer isn't gone but yet to come.
+    function gone() public view returns (bool) {
+        uint64 at = _last.observedAt;
+        return at != 0 && block.timestamp > uint256(at) + GONE_AFTER;
+    }
+
+    /// @notice Whether the last snapshot shows all that had happened on HyperCore at `time`, and what became of the vault's
+    ///         first `nonce` orders. The vault pays an LP who leaves only once it does, or the LP could leave ahead of a
+    ///         loss it has seen on HyperCore.
+    /// @dev Strictly after `time`: `observedAt` is in whole seconds, so one from the same second may be from before it.
+    ///      Also true once the relayer is `gone`: an exit then goes at the floor price, and mustn't wait for ever.
+    function shows(uint64 time, uint64 nonce) external view returns (bool) {
+        return gone() || (_last.observedAt > time && _last.executedNonce >= nonce);
     }
 
     function lastSnapshot() external view returns (Snapshot memory) {

@@ -45,8 +45,9 @@ contract FlashLoanLiquidator is IMorphoFlashLoanCallback {
 
 /// @notice Audit finding 3 (.solidity-auditor/runs/20261223-030250/full-report.md): `liquidate` used to put the whole
 ///         liquidation discount into the share price at once, so whoever held shares for that one moment took a part of
-///         it from the LPs whose USDC paid for the stock: about 480 of 539 USDC in the first two cases here. The
-///         discount now vests over `GAIN_VESTING`.
+///         it from the LPs whose USDC paid for the stock: about 480 of 539 USDC in the first three cases here. The
+///         discount now vests over `GAIN_VESTING`. Since finding 26 nobody can leave in the transaction of a liquidation
+///         either, which stops a flash loan but not somebody with money of its own.
 contract DiscountCaptureTest is RemoteBase {
     /// @dev Morpho's 7.4% bonus on SEIZE at CRASH_PX: 7,817.20 USDC of stock for 7,277.813201. Less one unit, because
     ///      Morpho rounds the repayment up.
@@ -65,18 +66,27 @@ contract DiscountCaptureTest is RemoteBase {
 
     // ─── nobody takes it by timing a liquidation ──────────────────────────
 
-    function test_flashLoan_takesNothing() public {
+    function test_flashLoan_cantLeaveInTimeToRepay() public {
         FlashLoanLiquidator attacker = new FlashLoanLiquidator(morpho, vault);
         usdc.mint(address(attacker), PURSE);
         uint256 loan = usdc.balanceOf(address(morpho)); // everything the lenders have there
+
+        vm.expectPartialRevert(ERC4626.ERC4626ExceededMaxRedeem.selector);
+        attacker.run(market, borrower, SEIZE, loan);
+    }
+
+    /// As much money, but the attacker's own, so it can wait for its exit.
+    function test_richCaller_takesNothing() public {
+        uint256 capital = usdc.balanceOf(address(morpho));
         uint256 lpBefore = _worth(lp);
 
-        attacker.run(market, borrower, SEIZE, loan);
-
-        assertEq(vault.inventory(), SEIZE, "the liquidation itself went through");
-        assertLe(usdc.balanceOf(address(attacker)), PURSE, "the caller gets none of the discount");
-        assertGe(_worth(lp), lpBefore, "and takes nothing else from the LP");
+        uint256 shares = _deposit(whale, capital);
+        vm.prank(whale);
+        vault.liquidate(market, borrower, SEIZE);
         assertEq(vault.lockedGain(), DISCOUNT, "all of it is still in the vault");
+        assertLe(_exit(whale, shares), capital, "the caller gets none of the discount");
+        assertEq(vault.inventory(), SEIZE, "the liquidation itself went through");
+        assertGe(_worth(lp), lpBefore, "and takes nothing else from the LP");
 
         _wait(vault.GAIN_VESTING());
         assertApproxEqAbs(_worth(lp) - lpBefore, DISCOUNT, 1, "and goes to the LP who paid for the stock");
@@ -89,14 +99,13 @@ contract DiscountCaptureTest is RemoteBase {
         uint256 shares = _deposit(whale, capital);
         _liquidate(SEIZE);
         _wait(2);
-        vm.prank(whale);
-        uint256 out = vault.redeem(shares, whale, whale);
+        uint256 out = _exit(whale, shares);
 
         assertLe(out - capital, DISCOUNT * 2 / vault.GAIN_VESTING(), "about a cent, not 480 USDC");
     }
 
-    /// Any loan, any price and any size, with an earlier discount still vesting.
-    function testFuzz_flashLoan_takesNothing(uint256 loan, uint256 px, uint256 earlier, uint256 age, uint256 seized)
+    /// Any amount, any price and any size, with an earlier discount still vesting.
+    function testFuzz_caller_takesNothing(uint256 capital, uint256 px, uint256 earlier, uint256 age, uint256 seized)
         public
     {
         px = bound(px, 180e3, 213e3) * 1e3; // on HyperCore's price grid; both borrowers stay liquidatable
@@ -108,15 +117,16 @@ contract DiscountCaptureTest is RemoteBase {
         uint256 assets = vault.totalAssets();
         uint256 locked = vault.lockedGain();
 
-        FlashLoanLiquidator attacker = new FlashLoanLiquidator(morpho, vault);
-        usdc.mint(address(attacker), PURSE);
-        loan = bound(loan, 1e6, usdc.balanceOf(address(morpho)));
-        attacker.run(market, borrower2, bound(seized, _smallest(px), 80e18), loan);
+        capital = bound(capital, 1e6, usdc.balanceOf(address(morpho)));
+        uint256 shares = _deposit(whale, capital);
+        vm.prank(whale);
+        vault.liquidate(market, borrower2, bound(seized, _smallest(px), 80e18));
 
         assertGt(vault.lockedGain(), locked, "the liquidation earned a discount");
-        assertApproxEqAbs(vault.totalAssets(), assets, 2, "which didn't move the share price");
-        assertLe(usdc.balanceOf(address(attacker)), PURSE, "so there was nothing to take");
-        assertGe(usdc.balanceOf(address(attacker)), PURSE - 1, "and a wei of rounding to lose");
+        assertApproxEqAbs(vault.totalAssets(), assets + capital, 2, "which didn't move the share price");
+        uint256 out = _exit(whale, shares);
+        assertLe(out, capital, "so there was nothing to take");
+        assertGe(out, capital - 2, "and only rounding to lose");
     }
 
     /// What a depositor earns depends on how much it brings and how long it stays, not on when it comes.
@@ -129,8 +139,7 @@ contract DiscountCaptureTest is RemoteBase {
         uint256 shares = _deposit(whale, capital);
         _liquidate(SEIZE);
         _wait(stay);
-        vm.prank(whale);
-        uint256 out = vault.redeem(shares, whale, whale);
+        uint256 out = _exit(whale, shares);
 
         uint256 vested = DISCOUNT * Math.min(stay, period) / period;
         assertApproxEqAbs(out, capital + vested * capital / (capital + others), 2);
@@ -184,8 +193,7 @@ contract DiscountCaptureTest is RemoteBase {
         uint256 lpBefore = _worth(lp);
         uint256 shares = _deposit(whale, LP_DEPOSIT);
         _liquidate(SEIZE);
-        vm.prank(whale);
-        uint256 out = vault.redeem(shares, whale, whale);
+        uint256 out = _exit(whale, shares);
         assertApproxEqAbs(out, LP_DEPOSIT, 1, "out at the price it came in at");
 
         _wait(vault.GAIN_VESTING());
@@ -223,7 +231,8 @@ contract DiscountCaptureTest is RemoteBase {
         vm.stopPrank();
 
         _wait(vault.GAIN_VESTING());
-        assertApproxEqAbs(_worth(lp), left, 1, "all that was left is the LP's");
+        uint256 shares = vault.balanceOf(lp) + vault.queued(lp); // the exit left a few in the queue
+        assertApproxEqAbs(vault.previewRedeem(shares), left, 1, "all that was left is the LP's");
         assertEq(vault.maxDeposit(whale), type(uint256).max, "and deposits are open again");
     }
 
@@ -269,9 +278,7 @@ contract DiscountCaptureTest is RemoteBase {
         _liquidate(SEIZE);
         _relay();
         _sync();
-        uint256 shares = vault.maxRedeem(lp);
-        vm.prank(lp);
-        vault.redeem(shares, lp, lp);
+        _exit(lp, vault.convertToShares(usdc.balanceOf(address(vault)) - risk.get().withdrawReserve));
         core.forcePosition(hedge, 0, 0);
         core.forceDexBalance(hedge, CORE_MARGIN);
         _setPrice(px);

@@ -4,6 +4,7 @@ pragma solidity ^0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {WithdrawQueueLib} from "../../src/libs/WithdrawQueueLib.sol";
+import {HyperCoreGateway} from "../../src/remote/HyperCoreGateway.sol";
 
 contract WithdrawQueueLibTest is Test {
     using WithdrawQueueLib for WithdrawQueueLib.Queue;
@@ -12,6 +13,7 @@ contract WithdrawQueueLibTest is Test {
 
     WithdrawQueueLib.Queue internal q;
     uint256 internal waiting; // the total the vault keeps
+    HyperCoreGateway internal gateway = new HyperCoreGateway(address(this), address(1), address(this), 0, 0);
 
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
@@ -138,13 +140,15 @@ contract WithdrawQueueLibTest is Test {
     // ─── helpers ──────────────────────────────────────────────────────────
 
     function _join(address lp, uint256 shares) internal {
-        q.join(lp, shares);
+        q.join(lp, shares, WithdrawQueueLib.PRICE_UNIT, gateway);
         waiting += shares;
     }
 
     function _claim(address lp, uint256 funded) internal returns (uint256 paid) {
-        paid = q.claim(lp, waiting, funded);
+        uint256 assets;
+        (paid, assets) = q.claim(lp, waiting, funded, WithdrawQueueLib.PRICE_UNIT, HyperCoreGateway(address(0)));
         assertLe(paid, funded);
+        assertEq(assets, paid, "at a price of one");
         waiting -= paid;
     }
 }
