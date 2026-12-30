@@ -126,6 +126,35 @@ contract LiquidationBeforeActivationTest is UnactivatedVault {
         assertApproxEqAbs(_worth(late), worth, 1, "and leaves nothing behind");
     }
 
+    // ─── a short from before this vault ───────────────────────────────────
+
+    /// Every deploy uses the same hedge account, so an earlier vault may have left a short there. Activated with it, the
+    /// LPs would carry what it earns or loses, so `base-stack.sh activate` refuses. This is the way out it names: anyone
+    /// can close the short through the new vault, whose LPs don't pay for it as long as it isn't activated.
+    function testFuzz_leftoverShort_canBeClosedBeforeActivation(address caller, uint256 units, uint256 px) public {
+        vm.assume(caller != address(0));
+        _setPrice(CRASH_PX);
+        units = bound(units, _minUnits(CRASH_PX), uint64(_coreUnits(SEIZE)));
+        uint256 value = Units.value(units * 10 ** (18 - SZ_DEC), CRASH_PX);
+        core.forcePosition(hedge, -int64(uint64(units)), uint64(value));
+        _post(0);
+        uint256 worth = _worth(early);
+
+        vm.prank(caller);
+        vault.syncHedge();
+        _relay();
+        vm.prank(caller);
+        vault.syncHedge();
+        assertEq(core.szi(hedge), 0, "closed");
+        (int64 pending,) = _pending();
+        assertEq(pending, 0, "and confirmed");
+
+        _activate();
+        _setPrice(_boundPx(px));
+        assertEq(_worth(early), worth, "no price moves the share price");
+        assertEq(vault.pauseFlags(), 0);
+    }
+
     // ─── helpers ──────────────────────────────────────────────────────────
 
     /// @dev The relayer places the short, it is confirmed, and the discount reaches the share price: from here on only
