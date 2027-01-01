@@ -547,6 +547,9 @@ contract Seiz3VaultRemote is
     /// @dev The gateway shows the account as it was up to `maxStateAge` ago. Margin sent after that would be missing from
     ///      `coreMargin` and raise the share price with the next snapshot, for anyone who deposits in between to share.
     ///      Margin taken out after that would still be in `coreMargin`, and the LPs would pay for it.
+    ///      Reverts while a position is open in the account, an earlier vault's for example: this one has no stock against
+    ///      it, and the LPs would carry what it earns or loses. `syncHedge`, which anyone may call, closes a short. One too
+    ///      small for HyperCore to close doesn't count.
     /// @param margin USDC (6 dec) the hedge account holds on HyperCore: all of it, not just the last transfer. Reverts
     ///        until the gateway shows just that, no less and no more, and on 0.
     function activateCore(uint256 margin) external onlyOwner nonReentrant {
@@ -555,6 +558,7 @@ contract Seiz3VaultRemote is
         coreFunded = true;
         (coreMargin,) = _usdcHeld();
         if (margin == 0 || coreMargin != margin) revert LowMargin();
+        if (_shortNotional(_shortOnCore(), _corePxUsdc(_oraclePx())) >= MIN_LIQUIDATION) revert HedgeDrift();
         emit MarginMoved(coreMargin, true);
     }
 

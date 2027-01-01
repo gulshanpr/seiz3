@@ -26,7 +26,10 @@ export const envSchema = z.object({
   /** mock: MockHyperCore on the local anvil; default the `core` in deployments/<NETWORK>-infra.json. */
   MOCK_CORE: address.optional(),
   TICK_MS: z.coerce.number().int().min(200).default(1000),
-  /** A snapshot at least this often, orders or not: keeps the gateway inside maxStateAge and its oracle current. */
+  /**
+   * A snapshot at least this often, orders or not: keeps the gateway inside maxStateAge and its oracle current. At most a
+   * third of maxStateAge (60 s by default), so that one missed snapshot stops nothing.
+   */
   HEARTBEAT_MS: z.coerce.number().int().min(1000).default(10_000),
   /**
    * The same while the vault holds stock, if that is shorter than HEARTBEAT_MS. The hook sells only at a price at most

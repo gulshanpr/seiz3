@@ -331,7 +331,7 @@ abstract contract RemoteBase is Test {
         vm.warp(block.timestamp + secs);
     }
 
-    /// @dev `secs` later, with a fresh snapshot: the vault reverts on one older than two minutes.
+    /// @dev `secs` later, with a fresh snapshot: the vault reverts on one older than the gateway's `maxStateAge`.
     function _wait(uint256 secs) internal {
         _nextBlock(secs - 1);
         _post(gateway.executedNonce()); // one second on its own

@@ -5,6 +5,7 @@ import {StdStorage, stdStorage} from "forge-std/StdStorage.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
+import {PrecompileLib} from "@hyper-evm-lib/src/PrecompileLib.sol";
 
 import {ISeiz3Vault} from "../../src/interfaces/ISeiz3Vault.sol";
 import {Units} from "../../src/libs/Units.sol";
@@ -86,7 +87,7 @@ contract LiquidationBeforeActivationTest is UnactivatedVault {
         int256 move = int256(Units.value(SEIZE, px)) - int256(Units.value(SEIZE, CRASH_PX));
         assertEq(int256(core.accountValue(hedge)) - onCore, -move, "the vault is hedged");
 
-        _activate();
+        _activateOverTheShort();
         assertEq(int256(vault.totalAssets()) - assets, move, "but the LPs get only the stock's move");
         assertEq(vault.coreMargin(), core.accountValue(hedge), "that went to the operator");
     }
@@ -163,6 +164,14 @@ contract LiquidationBeforeActivationTest is UnactivatedVault {
         _sync();
         assertEq(vault.confirmedShort(), -_coreUnits(vault.inventory()));
         _wait(vault.GAIN_VESTING());
+    }
+
+    /// @dev `activateCore` refuses while a short is open (test/remote/SmallLeads.t.sol), so it is shown none for the call.
+    function _activateOverTheShort() internal {
+        PrecompileLib.Position memory none;
+        vm.mockCall(address(gateway), abi.encodeCall(gateway.position, (address(vault), PERP_INDEX)), abi.encode(none));
+        _activate();
+        vm.clearMockedCalls();
     }
 
     /// @dev What `activateCore` sets, on its own.

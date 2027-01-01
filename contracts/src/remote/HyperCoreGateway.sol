@@ -86,7 +86,11 @@ contract HyperCoreGateway is ReceiverTemplate {
     address public account; // the vault: the only sender of orders, and the user the snapshots describe
     address public hedgeAccount; // the HyperCore address that holds the short (informational: relayer, API, CRE)
     address public relayer;
-    uint32 public maxStateAge = 120;
+    /// @notice The oldest snapshot, in seconds, that the vault goes by. A liquidation pays by its price, so this is how long
+    ///         the stock can fall unseen. With 60, a fall of 10% in two minutes costs 5%, less than the 6.9% Morpho's bonus
+    ///         takes off at 77% LLTV. Keep the relayer's `HEARTBEAT_MS` at a third of this or less: past it the vault takes
+    ///         no liquidations or deposits, and LPs can't leave while something is open.
+    uint32 public maxStateAge = 60;
     /// @notice How far the mark may be off the oracle, in bps of it, before the vault closes its deposits. Keep it at
     ///         `RiskParams.hedgeCapBps`: within that the vault's orders can fill, and the gap costs no more than they may.
     uint16 public maxMarkGapBps = 100;

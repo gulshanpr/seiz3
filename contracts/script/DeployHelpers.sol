@@ -37,7 +37,10 @@ library DeployHelpers {
             minDiscountBps: 300,
             oracleBandBps: 150,
             hedgeCapBps: 100,
-            maxSlippageBps: 100, // pool fee 30 + impact ≤ 50 + basis
+            // pool fee 30 + average impact ≤ 25 (half of maxImpactBps) + 100 for a pool under the oracle: after the bell a
+            // swap costs the hook's feeClosed, so nobody earns by correcting less. Whoever controls the pool's liquidity
+            // can take up to all of it per sale, so no higher than that
+            maxSlippageBps: 155,
             maxTries: 3,
             orderDelaySec: 5,
             cooldownOpenSec: 10,

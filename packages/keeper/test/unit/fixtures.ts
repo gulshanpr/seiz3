@@ -118,6 +118,7 @@ export const baseState: VaultState = {
   pendingHedge: basePending,
   inventory: 0n,
   confirmedShort: 0n,
+  shortOnCore: 0n,
   pauseFlags: 0n,
   lastUnwindAt: 0n,
   idleUsdc: USDC(100_000),
@@ -154,12 +155,18 @@ type StateOverrides = Omit<Partial<VaultState>, "risk" | "market" | "pendingHedg
   pendingHedge?: Partial<PendingHedge>;
 };
 
-/** Stock comes with its short, one Core size unit per 0.001 NVDAx, unless `confirmedShort` says otherwise. */
+/**
+ * Stock comes with its short, one Core size unit per 0.001 NVDAx, unless `confirmedShort` says otherwise. HyperCore still
+ * has the short the vault last read, unless `shortOnCore` says otherwise.
+ */
 export function makeState(overrides: StateOverrides = {}): VaultState {
   const { risk, market, pendingHedge, ...rest } = overrides;
+  const confirmedShort =
+    rest.confirmedShort ?? -((rest.inventory ?? baseState.inventory) / 10n ** 15n);
   return {
     ...baseState,
-    confirmedShort: -((rest.inventory ?? baseState.inventory) / 10n ** 15n),
+    confirmedShort,
+    shortOnCore: confirmedShort,
     ...rest,
     risk: { ...baseRisk, ...risk },
     market: { ...baseMarket, ...market },

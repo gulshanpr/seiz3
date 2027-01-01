@@ -10,5 +10,5 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 - **The idea:** `claimQueued(address lp)`, which anyone can call and which still pays only that LP. The keeper would call it once there is USDC for the queue.
 - **For it:** the other LPs get their gains in full, without waiting for someone whose USDC does no work.
 - **Against it:** a stranger could then choose when a queued LP is paid, for example while the share price is low. The LP might rather wait for it to recover, up to the price at its request. The older argument, that an LP paid early loses gains that haven't vested yet, is gone since finding 26's fix: a queued LP no longer gets them.
-- **Cost:** 53 bytes of the vault, which has 77 left with the fixes up to finding 26. The keeper and the web app's claim button change with it.
+- **Cost:** 53 bytes of the vault, which has 143 left with all the audit fixes. The keeper and the web app's claim button change with it.
 - **If the answer is yes:** the test numbers and the steps are in the follow-ups file, under "An LP who queues and never claims costs the others part of their gains".
