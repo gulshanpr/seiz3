@@ -41,6 +41,7 @@ export function stateSnapshot(state: VaultState): Record<string, unknown> {
     pendingHedge: state.pendingHedge,
     inventory: state.inventory,
     confirmedShort: state.confirmedShort,
+    shortOnCore: state.shortOnCore,
     pauseFlags: state.pauseFlags,
     lastUnwindAt: state.lastUnwindAt,
     idleUsdc: state.idleUsdc,

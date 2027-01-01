@@ -10,6 +10,7 @@ import {
 import {
   seiz3VaultRemoteAbi,
   demoOracleAbi,
+  hyperCoreGatewayAbi,
   iMorphoAbi,
   riskParamsAbi,
 } from "@seiz3/shared/abis";
@@ -78,6 +79,7 @@ export async function readState(
     marginTarget,
     queuedShares,
     riskAddress,
+    gatewayAddress,
     usdcAddress,
     paramsRaw,
     marketRaw,
@@ -93,6 +95,7 @@ export async function readState(
     vault("marginTarget"),
     vault("queuedShares"),
     vault("risk"),
+    vault("gateway"),
     vault("usdc"),
     read({ address: cfg.morpho, abi: iMorphoAbi, functionName: "idToMarketParams", args: [marketId] }),
     read({ address: cfg.morpho, abi: iMorphoAbi, functionName: "market", args: [marketId] }),
@@ -102,6 +105,7 @@ export async function readState(
   ]);
 
   const risk = asAddress(requireResult(riskAddress, "vault.risk"), "vault.risk");
+  const gateway = asAddress(requireResult(gatewayAddress, "vault.gateway"), "vault.gateway");
   const usdc = asAddress(requireResult(usdcAddress, "vault.usdc"), "vault.usdc");
   const params = requireResult(paramsRaw, "morpho.idToMarketParams");
   const oracle = asAddress(tupleValue(params, 2, "oracle"), "market oracle");
@@ -123,9 +127,10 @@ export async function readState(
     lltv: tupleBig(params, 4, "lltv"),
   };
 
-  const [riskRaw, marketOpen, idleUsdc, queueOwed, price, rateRaw] = await multiCall(publicClient, blockNumber, [
+  const [riskRaw, marketOpen, snapshot, idleUsdc, queueOwed, price, rateRaw] = await multiCall(publicClient, blockNumber, [
     read({ address: risk, abi: riskParamsAbi, functionName: "get" }),
     read({ address: risk, abi: riskParamsAbi, functionName: "marketOpen" }),
+    read({ address: gateway, abi: hyperCoreGatewayAbi, functionName: "lastSnapshot" }),
     read({ address: usdc, abi: erc20Abi, functionName: "balanceOf", args: [cfg.vault] }),
     read({
       address: cfg.vault,
@@ -185,6 +190,7 @@ export async function readState(
     pendingHedge,
     inventory: asBigInt(requireResult(inventory, "vault.inventory"), "inventory"),
     confirmedShort: asBigInt(requireResult(confirmedShort, "vault.confirmedShort"), "confirmedShort"),
+    shortOnCore: tupleBig(requireResult(snapshot, "gateway.lastSnapshot"), 1, "szi"),
     pauseFlags: asBigInt(requireResult(pauseFlags, "vault.pauseFlags"), "pauseFlags"),
     lastUnwindAt: asBigInt(requireResult(lastUnwindAt, "vault.lastUnwindAt"), "lastUnwindAt"),
     idleUsdc: asBigInt(requireResult(idleUsdc, "usdc.balanceOf(vault)"), "idleUsdc"),
@@ -270,6 +276,7 @@ function vaultRead(
     | "marginTarget"
     | "queuedShares"
     | "risk"
+    | "gateway"
     | "usdc"
   >,
 ): ReadCall {

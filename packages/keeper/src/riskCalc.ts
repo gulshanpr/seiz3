@@ -238,14 +238,22 @@ export function waitsForShort(seized: bigint, state: Pick<VaultState, "pendingHe
 /**
  * Whether more stock than `maxUnhedged` has no short, counting orders in flight (the vault's HedgeDrift on a
  * liquidation). HyperCore closed the short, and the vault sends no new one until the hedge account can carry it.
+ * With nothing in flight this goes by the gateway's last snapshot, as a sync would: the vault's own `confirmedShort` is
+ * from its last sync or sale, which may be hours ago. With an order in flight that snapshot may already hold its fill,
+ * which would then count twice.
  */
 export function lacksShort({
   inventory,
   confirmedShort,
+  shortOnCore,
   pendingHedge,
   risk,
-}: Pick<VaultState, "inventory" | "confirmedShort" | "pendingHedge" | "risk">): boolean {
-  return inventory / CORE_SIZE_UNIT + confirmedShort + pendingHedge.delta > risk.maxUnhedged;
+}: Pick<
+  VaultState,
+  "inventory" | "confirmedShort" | "shortOnCore" | "pendingHedge" | "risk"
+>): boolean {
+  const short = pendingHedge.delta === 0n ? shortOnCore : confirmedShort + pendingHedge.delta;
+  return inventory / CORE_SIZE_UNIT + short > risk.maxUnhedged;
 }
 
 /** The vault's TooSmall, with the Core oracle as far under Morpho's price as its band allows. */
@@ -451,7 +459,8 @@ export function evaluate(state: VaultState, now: bigint): Decision {
     return { action: { kind: "syncHedge" }, reason: "clear-pause" };
   }
 
-  //    Stock without its short needs a sync too: `unpause` clears the flags after a top-up, and nothing is pending.
+  //    Stock without its short needs a sync too: HyperCore may close the short at any time, and nothing on chain notices.
+  //    `unpause` also clears the flags after a top-up, and nothing is pending.
   //    That sync sends the short or pauses the vault, so it is never repeated for nothing.
   if (state.pauseFlags === 0n && lacksShort(state)) {
     return { action: { kind: "syncHedge" }, reason: "short-missing" };

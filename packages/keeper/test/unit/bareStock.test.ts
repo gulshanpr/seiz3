@@ -9,6 +9,12 @@ import {
   guards,
   lacksShort,
 } from "../../src/riskCalc.js";
+import {
+  buildRiskRequest,
+  parseRiskRequest,
+  serializeRiskRequest,
+  stateFromRiskRequest,
+} from "../../src/riskEngine.js";
 import type { Action, VaultState } from "../../src/types.js";
 import {
   BORROWER_A,
@@ -17,6 +23,7 @@ import {
   NOW,
   USDC,
   liquidatableBorrower,
+  makeConfig,
   makeState,
   readyPending,
 } from "./fixtures.js";
@@ -62,6 +69,45 @@ describe.each([1n, 500n, 2000n, 7777n])("stock without its short, maxUnhedged %s
     const closed = bare(0n, { shortOnCore: 0n, borrowers: [liquidatableBorrower()] });
 
     expect(evaluate(closed, NOW)).toEqual({ action: sync, reason: "short-missing" });
+    expect(guards(sync, closed, NOW).ok).toBe(true);
+    expect(guards(liquidation, closed, NOW)).toEqual({ ok: false, reason: "short-missing" });
+  });
+
+  it("is seen from the first unit over maxUnhedged that HyperCore closed", () => {
+    expect(lacksShort(bare(0n, { shortOnCore: limit + 1n - held }))).toBe(true);
+    expect(lacksShort(bare(0n, { shortOnCore: limit - held }))).toBe(false);
+  });
+
+  // The vault sent a short, HyperCore filled it, and the gateway shows that before the sync that confirms it: counted with
+  // the order it would hide that as much again is missing. The other way round for a buy-back.
+  it("goes by what the vault read last while an order is in flight", () => {
+    const sent = { confirmedShort: 0n, pendingHedge: readyPending({ delta: limit - held + 1n }) };
+    for (const shortOnCore of [0n, limit - held + 1n, -held]) {
+      expect(lacksShort(bare(held, { ...sent, shortOnCore }))).toBe(true);
+    }
+    const buyBack = { confirmedShort: -held - limit, pendingHedge: readyPending({ delta: limit }) };
+    for (const shortOnCore of [-held - limit, -held]) {
+      expect(lacksShort(bare(0n, { ...buyBack, shortOnCore }))).toBe(false);
+    }
+  });
+
+  it("reaches the risk engine, which decides the same", () => {
+    const closed = bare(0n, { shortOnCore: 0n });
+    const scan = {
+      ts: NOW,
+      blockNumber: closed.blockNumber,
+      morpho: closed.vault,
+      marketId: MARKET_ID,
+      price: closed.market.price,
+      lltv: closed.market.lltv,
+      borrowers: [],
+      liquidatableCount: 0,
+    };
+    const wire = serializeRiskRequest(buildRiskRequest(closed, scan, NOW, makeConfig()));
+    const received = stateFromRiskRequest(parseRiskRequest(JSON.parse(wire)));
+
+    expect(received.shortOnCore).toBe(0n);
+    expect(evaluate(received, NOW).reason).toBe("short-missing");
   });
 
   it("is synced first, ahead of a liquidation the vault would refuse", () => {

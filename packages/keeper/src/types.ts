@@ -6,7 +6,7 @@
  * Units:
  * - USDC amounts: 6 decimals.
  * - NVDAx inventory: 18 decimals.
- * - confirmedShort: Core size units, negative = short.
+ * - confirmedShort, shortOnCore: Core size units, negative = short.
  * - Morpho price: 1e36-scaled oracle price. `collateral * price / 1e36` yields
  *   borrow-asset units (USDC 6 dec) for an 18-dec collateral / 6-dec loan market.
  * - LLTV: 1e18 WAD (0.8e18 = 80%).
@@ -62,7 +62,10 @@ export interface VaultState {
   readonly vault: Address;
   readonly pendingHedge: PendingHedge;
   readonly inventory: bigint;
+  /** vault.confirmedShort(): the position as the vault's last sync or sale found it. Its own checks go by this. */
   readonly confirmedShort: bigint;
+  /** The position in the gateway's last snapshot: also shows a short that HyperCore has closed since. */
+  readonly shortOnCore: bigint;
   /** vault.pauseFlags(): 1 hedge stuck, 2 margin low, 4 owner, 8 margin on the move (with 4). 0 = not paused. */
   readonly pauseFlags: bigint;
   readonly lastUnwindAt: bigint;
@@ -212,6 +215,7 @@ export interface RiskRequest {
     readonly pendingHedge: PendingHedge;
     readonly inventory: bigint;
     readonly confirmedShort: bigint;
+    readonly shortOnCore: bigint;
     readonly pauseFlags: bigint;
     readonly lastUnwindAt: bigint;
     readonly idleUsdc: bigint;
