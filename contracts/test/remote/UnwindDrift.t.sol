@@ -102,7 +102,8 @@ contract UnwindDriftTest is RemoteBase {
         assertEq(_pendingDelta(), limit + 1);
     }
 
-    /// @dev A sale brings a short that is too small closer to the stock, so nothing changes there.
+    /// @dev A sale brings a short that is too small closer to the stock, so nothing changes there, past the limit either
+    ///      (audit finding 28, BareStockSale.t.sol).
     function testFuzz_unwind_sellsAFullChunkWhileTheShortIsTooSmall(uint256 limitSeed, uint256 dust) public {
         _start(_anyLimit(limitSeed), dust);
         _forceOverShort(-limit);
@@ -112,7 +113,10 @@ contract UnwindDriftTest is RemoteBase {
         assertEq(_pendingDelta(), 0, "nothing to buy back");
 
         _forceOverShort(-limit - 1);
-        _expectUnwindRefused(ISeiz3Vault.HedgeDrift.selector);
+        _unwind();
+        assertEq(vault.inventory(), stock - 2 * chunk);
+        assertEq(_overShort(), -1);
+        assertEq(_pendingDelta(), 0);
     }
 
     // ─── the way out at the limit ─────────────────────────────────────────
@@ -191,17 +195,17 @@ contract UnwindDriftTest is RemoteBase {
 
     // ─── any hedge, any pool, any fill ────────────────────────────────────
 
-    /// @dev Whatever the short is and however far the pool lets a chunk go: a step that runs leaves the short within the
-    ///      limit and sends one order for all of what is over.
+    /// @dev Whatever the short is, none at all included, and however far the pool lets a chunk go: a step that runs leaves
+    ///      the short at most the limit over the stock and sends one order for all of what is over.
     function testFuzz_unwind_staysInTheLimit(uint256 limitSeed, uint256 dust, int256 overShort, uint256 impactBps)
         public
     {
         _start(_anyLimit(limitSeed), dust);
         _setMaxImpact(bound(impactBps, 1, maxImpact));
-        int64 before = int64(bound(overShort, -limit - 1, limit + 1));
+        int64 before = int64(bound(overShort, -_stockUnits(), limit + 1));
         _forceOverShort(before);
 
-        if (_abs(before) > uint64(limit)) {
+        if (before > limit) {
             _expectUnwindRefused(ISeiz3Vault.HedgeDrift.selector);
             return;
         }

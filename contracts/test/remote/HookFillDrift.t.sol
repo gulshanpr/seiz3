@@ -109,7 +109,8 @@ contract HookFillDriftTest is RemoteBase {
         assertEq(_overShort(), limit);
     }
 
-    /// @dev A sale brings a short that is too small closer to the stock, so nothing changes there.
+    /// @dev A sale brings a short that is too small closer to the stock, so nothing changes there, past the limit either
+    ///      (audit finding 28, BareStockSale.t.sol).
     function test_hookFill_sellsAFullFillWhileTheShortIsTooSmall() public {
         _forceOverShort(-limit);
         assertEq(_capacity(), fullFill);
@@ -120,8 +121,12 @@ contract HookFillDriftTest is RemoteBase {
         assertEq(delta, 0, "nothing to buy back");
 
         _forceOverShort(-limit - 1);
-        assertEq(_capacity(), 0, "still never sells stock the short doesn't cover");
-        _expectVaultRefuses(unit, ISeiz3Vault.HedgeDrift.selector);
+        assertEq(_capacity(), fullFill);
+        _buy(fullFill);
+        assertEq(vault.inventory(), SEIZE - 2 * fullFill);
+        assertEq(_overShort(), -1);
+        (delta,) = _pending();
+        assertEq(delta, 0);
     }
 
     /// @dev At the limit no hook sale can start a buy-back and `syncHedge` sees nothing to do, so the unwind has to
@@ -160,7 +165,7 @@ contract HookFillDriftTest is RemoteBase {
 
         int64 room = limit;
         if (before > 0) room = limit - before;
-        if (before > limit || before < -limit) room = 0;
+        if (before > limit) room = 0;
         int64 most = _min(room, stock);
         int64 offered = _hedgeable(most, stock, stock + before);
         assertEq(_capacity(), _nvdax(offered), "all there is room for, and no more");

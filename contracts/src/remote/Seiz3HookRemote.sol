@@ -40,18 +40,19 @@ uint160 constant SEIZ3_HOOK_FLAGS =
 ///         each fill queues the matching reduce-only buy on HyperCore through `Seiz3VaultRemote.onHookFill`. The price is
 ///         never less than that buy may cost. Whatever the hook doesn't fill goes to the curve at a fee set by market
 ///         hours: wide after the bell, tight while the stock market is open.
-/// @dev Fills follow `unwindStep`'s rules: no owner pause, no hedge in flight, the short within `maxUnhedged` of
-///      −inventory, at most `maxUnhedged` per fill. The short must also be within `maxUnhedged` after the fill, so one
-///      that is already over the stock leaves room for less. No fill is worth less than `MIN_FILL`, or leaves the vault
-///      a rest that is: HyperCore would reject the buy-back. A fill sets the vault's pending hedge, so the next one
-///      waits for `syncHedge`. The hook only sells at its ask when the pool's own price is at or above it, so a buyer
-///      never pays more than the curve's current price. It holds no tokens between swaps.
+/// @dev Fills follow `unwindStep`'s rules: no owner pause, no hedge in flight, at most `maxUnhedged` per fill, and the
+///      short at most `maxUnhedged` over the stock after it, so one that is already over the stock leaves room for less.
+///      A short that is too small stops nothing: selling is the way out of stock that lost its short. No fill is worth
+///      less than `MIN_FILL`, or leaves the vault a rest that is: HyperCore would reject the buy-back. A fill that needs
+///      a buy-back sets the vault's pending hedge, so the next one waits for `syncHedge`. The hook only sells at its ask
+///      when the pool's own price is at or above it, so a buyer never pays more than the curve's current price. It holds
+///      no tokens between swaps.
 ///      The ask is never under the buy-back's limit price (`RiskParams.hedgeCapBps` over the oracle). HyperCore fills an
 ///      order at the price of whoever it meets: with a lower ask, a seller there could buy here, sell to the buy-back and
 ///      keep the difference. HyperCore's taker fee isn't in the ask; the vault pays it, also when it buys at the limit.
 ///      The ask is only as good as the snapshot it comes from: HyperCore's price is public, so whoever sees it rise
-///      past the ask first buys under it. The hook stops selling once the snapshot is over `maxFillAge` old; the spread
-///      has to cover what the price can do in that time.
+///      past the ask first buys under it. The hook stops selling once the snapshot is over `maxFillAge` old, and sells
+///      once per snapshot; the spread has to cover what the price can do in that time.
 contract Seiz3HookRemote is IHooks, Ownable {
     using PoolIdLibrary for PoolKey;
     using StateLibrary for IPoolManager;
@@ -91,6 +92,7 @@ contract Seiz3HookRemote is IHooks, Ownable {
     ///         the vault holds stock (`STOCK_HEARTBEAT_MS`, 10 s by default): under it, the hook stops selling between two
     ///         snapshots. It can only be stricter than the gateway's `maxStateAge`, which every read goes by.
     uint32 public maxFillAge = 15;
+    uint64 internal _soldAt; // `observedAt` of the snapshot the last fill was sold on
 
     Settings internal _s;
 
@@ -206,10 +208,13 @@ contract Seiz3HookRemote is IHooks, Ownable {
         (int64 pending,,,) = v.pendingHedge();
         uint256 inv = v.inventory();
         if (pending != 0 || inv == 0) return 0;
+        // Stock without a short needs no buy-back, so there `pending` doesn't hold the next fill up. A buyer who sees the
+        // price rise first could take all of it before the next snapshot.
+        if (gateway.lastSnapshot().observedAt == _soldAt) return 0;
 
-        // never sell stock the short doesn't cover (same check as `unwindStep`)
+        // never add to a short that is over the stock by more than the limit (same check as `unwindStep`)
         int64 gap = -int64(Units.toCoreSize(inv, szDecimals)) - gateway.position(address(v), perpIndex).szi;
-        if ((gap >= 0 ? uint64(gap) : uint64(-gap)) > r.maxUnhedged) return 0;
+        if (gap > int64(r.maxUnhedged)) return 0;
 
         // only sell at the ask when the curve is at or above it: the buyer never pays more than the pool's price
         (uint160 sqrtPriceX96,,,) = poolManager.getSlot0(poolId);
@@ -297,6 +302,7 @@ contract Seiz3HookRemote is IHooks, Ownable {
         nvdaxOut = _hedgeable(Math.min(nvdaxOut, capacity)); // whole Core units: the buy-back is exact
         if (nvdaxOut == 0) return BeforeSwapDeltaLibrary.ZERO_DELTA;
         uint256 usdcIn = Math.mulDiv(nvdaxOut, ask, 1e18, Math.Rounding.Ceil); // ≤ the exact-in amount by construction
+        _soldAt = gateway.lastSnapshot().observedAt;
 
         // pay the vault from the PoolManager, then move the stock from the vault into it; the buyer's own
         // settlement after the swap closes both deltas

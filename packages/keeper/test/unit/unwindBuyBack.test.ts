@@ -40,7 +40,14 @@ describe.each([4n, 500n, 2000n, 7777n])("buy-back of an unwind with maxUnhedged 
     expect(needed(limit / 2n, { held: part })).toBe(limit / 2n + part);
   });
 
-  it("is just the chunk while the short is too small", () => {
-    expect(needed(-part)).toBe(limit);
+  it("is less while the short is too small, by what is missing", () => {
+    expect(needed(-part)).toBe(limit - part);
+    expect(needed(-part, { estimate: part + 1n })).toBe(1n);
+    expect(needed(1n - limit)).toBe(1n);
+  });
+
+  // After HyperCore closed the short there may be nobody left to buy from, and the sale is the only way out of the stock.
+  it("is nothing for stock without its short, so the sale doesn't wait for an ask", () => {
+    for (const missing of [limit, limit + 1n, plenty / 2n, plenty]) expect(needed(-missing)).toBe(0n);
   });
 });
