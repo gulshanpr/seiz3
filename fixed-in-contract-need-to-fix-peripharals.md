@@ -2,6 +2,13 @@
 
 Follow-ups outside the contracts (keeper, relayer, API, bots, web) that came up while fixing the audit findings. Remove an entry once it is fixed.
 
+## Before the redeploy
+
+- [ ] Set `HEARTBEAT_MS` in `.env.local` to 20000 or less before the new gateway goes live ([why](#the-heartbeat-has-to-be-a-third-of-maxstateage-or-less)).
+- [ ] Ship the new keeper and risk engine together, because the new engine refuses requests from the old keeper ([why](#the-new-vault-needs-the-new-keeper-and-risk-engine-first)).
+
+The rest of what the redeploy needs is under [the audit fixes aren't live until the redeploy](#the-audit-fixes-arent-live-until-the-redeploy).
+
 ## The swap card promises vault stock for purchases the hook sends to the curve
 
 Came up with audit finding 12 (the hook accepts a fill below the hedge minimum).
