@@ -75,7 +75,7 @@ Came up with audit finding 28 (the vault cannot sell stock after HyperCore shrin
 Came up with audit finding 10 (the gateway settles an order against an old position). That fix didn't cause it: the old gateway does the same. Unlike most other entries, the fix belongs in the contracts. It can't happen while CRE is off, as on the live stack. Fix it before turning CRE on.
 
 - **Problem:** CRE reads the position before HyperCore fills the short, but its report lands after the relayer's acknowledgement. If the relayer's HyperCore clock is also a second or more behind CRE's, the gateway takes the old position as the newer one, and `syncHedge` sends the short again.
-- **Cause:** [`_post`](contracts/src/remote/HyperCoreGateway.sol#L195) compares the two sources by time alone, and their clocks can differ. [`syncHedge`](contracts/src/remote/Seiz3VaultRemote.sol#L379) checks `settled()` only while an order is pending, so a report that lands after the short is confirmed does the same harm.
+- **Cause:** [`_post`](contracts/src/remote/HyperCoreGateway.sol#L207) compares the two sources by time alone, and their clocks can differ. [`syncHedge`](contracts/src/remote/Seiz3VaultRemote.sol#L381) checks `settled()` only while an order is pending, so a report that lands after the short is confirmed does the same harm.
 - **Checked:** in Foundry tests on 2026-12-30, with the relayer's clock one second behind, a liquidation of 40 NVDA ended with a short of 80, whether the report landed before or after the sync. With equal clocks it stayed at 40.
 - **To do:** in `_post`, ignore a CRE report unless its time is at least a few seconds after the last acknowledgement (`executedAt`). A trial with 10 seconds stopped both cases, and the other contract tests still passed. The margin has to be larger than the clocks can differ, so measure that first. Letting only the relayer's snapshots settle orders is not enough: it misses the report that lands after the sync. Check that the margin also covers the audit's lead "A DON snapshot can mix one node's time with another node's position". Start with a failing test for both cases.
 - **Until then:** keep CRE off for the gateway (`scripts/base-stack.sh sepolia cre-forwarder off`).
@@ -154,7 +154,7 @@ What is left of audit finding 21 (a depositor takes a part of a margin top-up). 
 - **Problem:** if the operator sends margin to the hedge account without a word, the next snapshot counts it as the hedge's gain, and whoever deposited just before takes a part. When margin is taken out that way, the LPs pay for it. Only the operator can cause it, by skipping a step.
 - **Cause:** all the vault sees is a balance that has changed. It can't tell who changed it.
 - **Checked:** `test_topUp_withoutStartMarginMove_isTheLps` in `MarginTopUpCapture.t.sol`.
-- **To do:** let the bots raise an alert when [`usdcHeld`](contracts/src/remote/HyperCoreGateway.sol#L327)'s cash changes by more than a few USDC while the position stays the same and no margin move is under way.
+- **To do:** let the bots raise an alert when [`usdcHeld`](contracts/src/remote/HyperCoreGateway.sol#L357)'s cash changes by more than a few USDC while the position stays the same and no margin move is under way.
 - **Until then:** move margin only with the script. It needs the new vault: the one that is live has no `startMarginMove`.
 
 ## The new `activate` hasn't run on Base Sepolia yet
@@ -170,7 +170,7 @@ Came up with audit finding 15 too. The live vault was activated with the old cod
 Came up with audit finding 20 (liquidation before activation), and is a lead in the audit report ("Two vaults can share one hedge account"). Fixed in `scripts/base-stack.sh <net> activate`, which refuses. What is left is in the contracts: `activateCore` called by hand doesn't check.
 
 - **Problem:** every deploy uses the same hedge account. If an earlier vault's short is still open there at activation, the new LPs carry what it earns or loses, without any stock against it, until somebody calls `syncHedge`.
-- **Cause:** [`activateCore`](contracts/src/remote/Seiz3VaultRemote.sol#L555) checks the account's balance, not its position.
+- **Cause:** [`activateCore`](contracts/src/remote/Seiz3VaultRemote.sol#L552) checks the account's balance, not its position.
 - **Checked:** in a Foundry test on 2026-12-31, with 40 NVDA left short, a price drop of 10% raised `totalAssets` from 100,000 to 100,782 USDC. A rise costs the LPs as much. The script was checked on a local stack with the real relayer: it refused, a stranger closed the short through the new vault, and then it activated. The live hedge account had no position on 2026-12-31.
 - **To do:** in `activateCore`, `if (_shortNotional(_shortOnCore(), _corePxUsdc(_oraclePx())) >= MIN_LIQUIDATION) revert HedgeDrift();`. It took 45 bytes on top of 22, and there are 85 left (see "The vault is close to the contract size limit").
 - **Until then:** activate only with the script.
@@ -195,14 +195,14 @@ Came up with audit finding 22 (the margin view reports no shortfall while the va
 - **Problem:** `marginTarget()` is the margin for one more liquidation at the cap, on top of the stock. A liquidation counts the short instead. With the short up to `maxUnhedged` over the stock, an account funded to exactly `marginTarget()` is refused a liquidation at the cap (`LowMargin`).
 - **Checked:** in a Foundry test on 2026-12-31 at the default settings, 170 USDC were missing, for a short 2 NVDA over the stock. It ends with the next unwind, which buys that part back.
 - **Why it isn't in 22:** the keeper's [`carriedShort`](packages/keeper/src/riskCalc.ts#L270) divides by `marginTarget` and counts the stock itself. With only the vault changed, it would size liquidations too small.
-- **To do:** price [`marginTarget`](contracts/src/remote/Seiz3VaultRemote.sol#L516) by the vault's `_shortToCarry`, as `marginShortfall` is, and make `carriedShort` use the same short. The two have to go live together.
+- **To do:** price [`marginTarget`](contracts/src/remote/Seiz3VaultRemote.sol#L513) by the vault's `_shortToCarry`, as `marginShortfall` is, and make `carriedShort` use the same short. The two have to go live together.
 
 ## An LP who queues and never claims costs the others part of their gains
 
 Came up with audit finding 16 too. This one belongs in the contracts, with a small change in the keeper and the web app. No deposits at risk.
 
 - **Problem:** what a queued LP is owed is set aside until it claims. If it never claims, its USDC buys no stock, but its shares still take their part of every gain. Since finding 26's fix that part goes to the other LPs, but only once the LP claims.
-- **Cause:** only the LP itself can call [`claimQueued`](contracts/src/remote/Seiz3VaultRemote.sol#L307).
+- **Cause:** only the LP itself can call [`claimQueued`](contracts/src/remote/Seiz3VaultRemote.sol#L304).
 - **Checked:** in Foundry tests on 2026-12-30, with half of the shares queued and enough USDC to pay them. The other LPs earned 539 USDC from two liquidations, and 1,079 from the same two when the queued LP claimed first. It isn't worth doing on purpose: since finding 26's fix a queued LP earns nothing, and it would have earned 1,618 if it hadn't queued at all, because the vault could then take six. While the vault holds stock any LP can join the queue, also with USDC to spare.
 - **To do:** let anyone claim for an LP, `claimQueued(address lp)`, which still pays only that LP, and have the keeper call it once there is USDC for the queue. The web app's [claim button](packages/web/src/components/try/VaultCard.tsx#L62) then passes the wallet's address. It takes 53 bytes of the vault (see the next entry).
 - **Decide first:** whether a stranger may choose when a queued LP is paid. See [the improvement notes](improvement-notes.md).
@@ -211,7 +211,7 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 
 Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything now.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 109 left with the fixes up to 28, measured on 2026-12-31. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 188 left with the fixes up to 28 and the mark price leads, measured on 2027-01-02. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them.
 - **To do when a fix doesn't fit:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
 
@@ -248,6 +248,31 @@ Came up with audit finding 23 (a stopped relayer blocks every LP exit). The cont
 - **To do:** read `valuation(stock)` on the gateway, with the vault's `inventory()` in Core size units. On `None` (0), say that withdrawals are closed until the relayer is back, and for a day at most. On `Floor` (3), say what the LP would leave behind and ask before sending. In the API, send no share price instead of 0. Gateways deployed before this fix don't have `valuation`, so change it together with the redeploy, and before anyone else's money goes in: without the warning an LP can lose its part of the stock with one click.
 - **Until then:** while the relayer is down and the vault holds stock, don't withdraw on `/try`. Wait for the relayer.
 
+## The web app doesn't say why deposits are closed, or that leaving during a price gap pays less
+
+Came up with the audit leads on the mark price. The contracts are fixed; this is about what an LP sees while HyperCore's mark is more than `maxMarkGapBps` (1%) off its oracle and the vault has a short.
+
+- **Problem, deposits:** they are closed then, but [`VaultCard`](packages/web/src/components/try/VaultCard.tsx#L46) still offers "Deposit", which fails with `ERC4626ExceededMaxDeposit`. At the gap testnet had on 2027-01-02 (18%), that would be all the time the vault holds stock.
+- **Problem, withdrawals:** with the mark over the oracle the share price counts the short at the mark, so an LP who leaves gets less. ["Withdraw all"](packages/web/src/components/try/VaultCard.tsx#L54) doesn't say so. The request alone settles it: the LP gets no more than the price at the request, even if the gap closes before it claims.
+- **To do:** read `valuation(stock)` on the gateway, with the vault's `inventory()` in Core size units. On `Apart` (4), disable "Deposit" and say that HyperCore's mark and oracle prices are too far apart and that deposits open again by themselves. Before a withdrawal, show both prices, say that leaving now pays less than waiting for the gap to close, and ask. This is the same read and the same place as the entry above, so do them together, with the redeploy: older gateways don't have `valuation`.
+
+## Nobody is told when the mark is far off the oracle
+
+Came up with the audit leads on the mark price.
+
+- **Problem:** during a gap deposits are closed, the hook doesn't sell, the vault's buy-backs don't fill (mark too high) or it takes no liquidations (mark too low). All of that is on purpose and ends with the gap, but on a thin book a gap can last, and nothing says that there is one.
+- **To do:** in [`alerts.ts`](packages/bots/src/alerts.ts#L27), compare the gateway's `markPx` and `oraclePx` and alert when they are more than `maxMarkGapBps` apart for a few minutes, with both prices and what has stopped. Alert also with no stock in the vault: with the mark too low, liquidations stop then too. The gateway that is live has both prices but not `maxMarkGapBps`; use 1% there.
+- **What helps:** the market maker bot. Its quotes around the oracle give the vault's orders something to fill against.
+
+## The hedge account must stay out of Hyperliquid's unified mode
+
+Came up with the audit leads on spot USDC and isolated margin. Nothing is wrong today.
+
+- **Why:** the vault counts the account's USDC on the xyz DEX plus its spot USDC. In the standard mode those are two balances. In unified or portfolio-margin mode they are one, and [Hyperliquid's docs](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/account-abstraction-modes) say that the numbers for a single DEX are not meaningful then. The share price and every margin check would be wrong.
+- **Checked on 2027-01-02, read only:** the account `0x6011…40cB` has cross margin on xyz:NVDA, 100.98 USDC on xyz and 1.00 in spot, each counted once. The info API's `userAbstraction` answers `default` for it.
+- **Until then:** don't switch the mode, although Hyperliquid recommends the unified one to most users. The account's key can do it, and the relayer has that key. Use a standard-mode account for the redeploy as well.
+- **To do:** let the relayer ask for `userAbstraction` when it starts and now and then, and post nothing while it is `unifiedAccount`, `portfolioMargin` or `dexAbstraction`. Without snapshots the vault fails closed.
+
 ## The demo buyer moves the pool when the hook has nothing to sell
 
 Came up with audit finding 19 too. Demo only, and rare with the new relayer.
@@ -272,6 +297,7 @@ Came up with audit finding 24 (the hook ask sits below the buy-back price cap). 
 
   The highest taker fee costs up to 1.07 USDC per 2 NVDA sold through the hook, and nothing with the hook's spread at `hedgeCapBps` + 30.
 - **To do with the redeploy:** set `hedgeCapBps` to 50 (from [`defaultRisk`](contracts/script/DeployHelpers.sol#L39), which [`RemoteActors.s.sol`](contracts/script/RemoteActors.s.sol#L45) sets again) and `spreadOpenBps` to 80 (`setSettings` on the hook); `spreadClosedBps` can stay at 100. The hook then sells at 0.80% while the market is open and covers the fee.
+- **The mark gap limit goes with it:** set `setMaxMarkGap` on the gateway to the same value as `hedgeCapBps`. It starts at 100.
 - **Not lower than 50 with the demo's market maker:** it quotes 30 bps from the oracle (`MM_SPREAD_BPS`) and leaves a quote alone until it is 15 bps off. The limit also applies to the short after a liquidation: with too few bids that close to the oracle, less of it fills, and the market feed lowers the liquidation cap. Watch the first liquidation after the change.
 
 ## Choose how fast stock without a short is sold
@@ -289,7 +315,7 @@ Came up with audit finding 28 (the vault cannot sell stock after HyperCore shrin
   [`RemoteActors.s.sol`](contracts/script/RemoteActors.s.sol#L45) sets 0.5 NVDA every 10 or 30 seconds. The demo's 200 USDC deposit buys less than 1 NVDA, which is sold in about a minute.
 - **Faster for now:** more margin. With enough for the short, the next `syncHedge` sends it, and the LPs no longer carry the price (`scripts/base-stack.sh <net> margin <usdc>`).
 - **To do before the vault holds bigger amounts:** lower `cooldownClosedSec` (`RiskParams.setParams`, by the owner, at any time). It paces every sale after the bell, so check that the pool gets refilled as fast: each step may move its price by `maxImpactBps`.
-- **If that isn't enough:** let [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L704) sell all the stock that has no short in one step. The chunk is small so that the short is never far over the stock before its buy-back lands, and this stock needs no buy-back. `maxImpactBps` still limits the step. Leave the hook at one `maxUnhedged` per snapshot: its price is public before it changes.
+- **If that isn't enough:** let [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L701) sell all the stock that has no short in one step. The chunk is small so that the short is never far over the stock before its buy-back lands, and this stock needs no buy-back. `maxImpactBps` still limits the step. Leave the hook at one `maxUnhedged` per snapshot: its price is public before it changes.
 
 ## "How it works" shows a lower ask than the new hook's
 
@@ -303,7 +329,7 @@ Came up with audit finding 24 (the hook ask sits below the buy-back price cap). 
 Applies to every finding, not just 19. Nothing to fix in the code.
 
 - **Problem:** the vault, the hook, the gateway and `RiskParams` on Base Sepolia can't be upgraded, so they keep the audit's bugs whatever is merged. Sending the relayer ETH gets the live stack running again, but on the old contracts. It is fine for a testnet demo; don't put real money in.
-- **When:** redeploy once, after the audit's fixes are merged, up to finding 28. An earlier redeploy would have to be repeated.
+- **When:** redeploy once, after the audit's fixes are merged, up to finding 28 and the leads' pull requests on top of it. An earlier redeploy would have to be repeated.
 - **From where:** the top branch of the stack, or after merging all of its pull requests. `main` and `improve-contract` don't have the fixes yet.
 - **Before the new contracts, or together with them:** the new relayer, keeper and risk engine, and ETH for the relayer. The new stack uses the same relayer account unless `BASE_RELAYER_PRIVATE_KEY` changes. The other entries that mention the redeploy have the details.
 - **Until the new relayer runs:** don't use `to-xyz` or `from-xyz` while LPs have money in the vault. The old relayer can miss USDC on its way between the two balances, and the share price is off by as much until its next snapshot.

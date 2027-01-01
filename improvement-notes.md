@@ -6,7 +6,7 @@ Design questions that are still open. None of them is urgent or puts deposits at
 
 Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wait for).
 
-- **Today:** only the LP itself can call [`claimQueued`](contracts/src/remote/Seiz3VaultRemote.sol#L307). If it never does, its USDC sits idle in the vault while its shares keep taking a part of every gain, which the others only get once it claims.
+- **Today:** only the LP itself can call [`claimQueued`](contracts/src/remote/Seiz3VaultRemote.sol#L304). If it never does, its USDC sits idle in the vault while its shares keep taking a part of every gain, which the others only get once it claims.
 - **The idea:** `claimQueued(address lp)`, which anyone can call and which still pays only that LP. The keeper would call it once there is USDC for the queue.
 - **For it:** the other LPs get their gains in full, without waiting for someone whose USDC does no work.
 - **Against it:** a stranger could then choose when a queued LP is paid, for example while the share price is low. The LP might rather wait for it to recover, up to the price at its request. The older argument, that an LP paid early loses gains that haven't vested yet, is gone since finding 26's fix: a queued LP no longer gets them.
