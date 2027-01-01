@@ -33,7 +33,9 @@ contract GatewayValuationTest is Test {
         uint64 stock,
         uint256 age
     ) public {
-        px = uint64(bound(px, 1, type(uint64).max));
+        // so that the position's notional, alone and added to the account value, fits the snapshot's fields
+        px = uint64(bound(px, 1, 2 ** 31 - 1));
+        value = int64(bound(value, -(2 ** 62), 2 ** 62 - 1));
         _post(value, spot, px, szi);
         skip(bound(age, 0, gateway.maxStateAge()));
 
@@ -123,7 +125,9 @@ contract GatewayValuationTest is Test {
         s.accountValue = value;
         s.spotUsdcWei = spot;
         s.oraclePx = px;
+        s.markPx = px;
         s.szi = szi;
+        s.ntlPos = uint64(szi < 0 ? -szi : szi) * px;
         vm.prank(relayer);
         gateway.relay(s);
     }

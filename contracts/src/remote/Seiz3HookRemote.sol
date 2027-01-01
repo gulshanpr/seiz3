@@ -222,6 +222,12 @@ contract Seiz3HookRemote is IHooks, Ownable {
 
         // what is sold adds to a short that is already over the stock (gap > 0): sell only what keeps it in the limit
         uint64 room = gap > 0 ? r.maxUnhedged - uint64(gap) : r.maxUnhedged;
+        // With the mark over the buy-back's limit price HyperCore wouldn't fill one: sell only stock that has no short.
+        // Otherwise the mark is under the ask, which is never below that limit.
+        if (gateway.markPx(perpIndex) > Units.offsetPx(_oraclePx(), r.hedgeCapBps, true, szDecimals)) {
+            uint64 bare = gap < 0 ? uint64(-gap) : 0;
+            if (bare < room) room = bare;
+        }
         uint256 cap = Math.min(inv, Units.fromCoreSize(room, szDecimals));
         // the hook pays the vault out of the PoolManager's USDC before the buyer settles, so it can't take more
         // than the PoolManager holds

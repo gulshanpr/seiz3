@@ -86,6 +86,7 @@ interface ISeiz3Vault {
     error NotRescuable();
     error NotHook();
     error TooSmall();
+    error MarkUnderLimit(uint64 markPx, uint64 oraclePx); // the gateway's (`pxToShort`), here for the vault's ABI
 
     // ─── keeper-facing ────────────────────────────────────────────────────
     function liquidate(MarketParams calldata params, address borrower, uint256 seized) external;

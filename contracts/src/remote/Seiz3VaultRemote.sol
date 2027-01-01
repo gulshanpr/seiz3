@@ -130,11 +130,7 @@ contract Seiz3VaultRemote is
         uint8 szDecimals; // from Hyperliquid's info API (`meta`) in the deploy script
     }
 
-    constructor(address owner_, Wiring memory w)
-        ERC20("Seiz3 Vault USDC", "abUSDC")
-        ERC4626(w.usdc)
-        Ownable(owner_)
-    {
+    constructor(address owner_, Wiring memory w) ERC20("Seiz3 Vault USDC", "abUSDC") ERC4626(w.usdc) Ownable(owner_) {
         address c0 = Currency.unwrap(w.poolKey.currency0);
         address c1 = Currency.unwrap(w.poolKey.currency1);
         bool nvdax0 = c0 == address(w.nvdax) && c1 == address(w.usdc);
@@ -251,7 +247,8 @@ contract Seiz3VaultRemote is
     ///      loss a newcomer would get almost every share for next to nothing, and with them what is still vesting, which
     ///      is then most of what the LPs have left. It opens again by itself as the gains vest, within a day.
     ///      Closed too if the hedge has lost more than the LPs have: a deposit would only fill that hole.
-    ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert.
+    ///      A stale snapshot can't price a deposit; that closes them too, since `maxDeposit` must not revert. Nor can one
+    ///      with the mark far off the oracle (`Basis.Apart`): the short counts for less then, until the gap closes.
     ///      Closed while an order is in flight: until it fills, stock and short don't match, so a price move since the last
     ///      snapshot is a gain that somebody who saw it on HyperCore would share without having risked anything.
     function _depositsClosed() internal view returns (bool) {
@@ -619,8 +616,8 @@ contract Seiz3VaultRemote is
     // ═══ internals ═════════════════════════════════════════════════════════
 
     /// @dev The liquidation pre-checks: not paused, no bigger short in flight, allow-listed market, hedge account counted,
-    ///      big enough to hedge, notional ≤ cap, lending oracle within band of the Core oracle, margin for the short
-    ///      after this one.
+    ///      big enough to hedge, mark not under the short's limit price, notional ≤ cap, lending oracle within band of the
+    ///      Core oracle, margin for the short after this one.
     ///      Anyone may call `liquidate`, and the vault pays for the stock. If every short in flight held up the next
     ///      liquidation, a small one would keep the vault out of a big one and leave that to its caller. So it waits only
     ///      for shorts bigger than its own: to keep the vault out of a position, someone has to hand it a bigger one, or
@@ -645,7 +642,7 @@ contract Seiz3VaultRemote is
         if (confirmedShort + p.delta > _target() + int64(r.maxUnhedged)) revert HedgeDrift();
         if (!coreFunded) revert CoreAccountMissing(); // `coreMargin` must be booked before the hedge earns or loses
 
-        corePx = _oraclePx();
+        corePx = gateway.pxToShort(r.hedgeCapBps);
         uint256 pxUsdc = _corePxUsdc(corePx);
         uint256 notional = Units.value(seized, pxUsdc);
         if (notional < MIN_LIQUIDATION) revert TooSmall();
@@ -802,10 +799,10 @@ contract Seiz3VaultRemote is
         return gateway.position(address(this), perpIndex).szi;
     }
 
-    /// @dev Isolated margin on a HIP-3 DEX: account value there already includes the position's uPnL.
+    /// @dev Cross margin, so the whole account on the HIP-3 DEX backs the short. Its value there already includes the
+    ///      position's uPnL, at the mark: HyperCore goes by that too.
     function _dexAccountValue() internal view returns (uint256) {
-        int64 v = gateway.accountMarginSummary(perpDexIndex, address(this)).accountValue;
-        return v > 0 ? uint256(uint64(v)) : 0;
+        return gateway.marginUsdc();
     }
 
     /// @dev With no stock and no order in flight, a short that is still open is one `_isHedged` found too small to close.
