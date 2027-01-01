@@ -56,6 +56,14 @@ describe.each([1n, 500n, 2000n, 7777n])("stock without its short, maxUnhedged %s
     expect(lacksShort(bare(-limit, { pendingHedge: readyPending({ delta: limit }) }))).toBe(false);
   });
 
+  // Audit lead "the liquidation path ignores a short that HyperCore closed": the vault's `confirmedShort` is from its last
+  // sync or sale, and doesn't show it. The gateway's snapshot does.
+  it("is seen as soon as the gateway shows it, whatever the vault read last", () => {
+    const closed = bare(0n, { shortOnCore: 0n, borrowers: [liquidatableBorrower()] });
+
+    expect(evaluate(closed, NOW)).toEqual({ action: sync, reason: "short-missing" });
+  });
+
   it("is synced first, ahead of a liquidation the vault would refuse", () => {
     const borrowers = [liquidatableBorrower()];
 
