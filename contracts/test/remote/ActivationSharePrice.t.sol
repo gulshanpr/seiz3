@@ -144,7 +144,8 @@ contract ActivationSharePriceTest is RemoteBase {
         assertEq(_worth(lp), LP_DEPOSIT, "the LP doesn't pay for it");
     }
 
-    /// Closing an old short costs a little, and that is margin gone too.
+    /// Closing an old short costs a little, and that is margin gone too. If it cost nothing the margin is right, but the
+    /// gateway still shows the short: that is refused as well.
     function testFuzz_activateCore_waitsForAnOldShortToShowClosed(uint256 closePx) public {
         uint256 grid = 10 ** SZ_DEC;
         closePx = bound(closePx, CRASH_PX * 95 / 100 / grid, CRASH_PX * 105 / 100 / grid) * grid;
@@ -155,9 +156,11 @@ contract ActivationSharePriceTest is RemoteBase {
         uint64 left = uint64(CORE_MARGIN + Units.value(SEIZE, CRASH_PX) - Units.value(SEIZE, closePx));
         core.forceDexBalance(hedge, left);
 
-        assertEq(_tryToActivate(left), left == CORE_MARGIN, "only if closing it cost nothing");
+        vm.expectRevert(left == CORE_MARGIN ? ISeiz3Vault.HedgeDrift.selector : ISeiz3Vault.LowMargin.selector);
+        vm.prank(owner);
+        vault.activateCore(left);
         _post(0);
-        if (!vault.coreFunded()) assertTrue(_tryToActivate(left));
+        assertTrue(_tryToActivate(left));
         _post(0);
         assertEq(_worth(lp), LP_DEPOSIT);
         assertEq(vault.hedgeGain(), 0);

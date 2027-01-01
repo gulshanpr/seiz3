@@ -366,8 +366,10 @@ activate_core() {
   refuse_open_position "$vault"
   margin=$(hedge_usdc6)
   [[ $margin != 0 ]] || { echo "nothing on HyperCore for $HEDGE: fund it first" >&2; exit 1; }
-  # what the vault says while the gateway is behind HyperCore; waiting helps with nothing else
+  # what the vault says while the gateway is behind HyperCore; waiting helps with nothing else. HedgeDrift: it still shows
+  # a position that refuse_open_position has just seen closed
   behind="$(cast sig "CoreAccountMissing()")|$(cast sig "LowMargin()")|$(cast sig "StaleState(uint64)")"
+  behind+="|$(cast sig "HedgeDrift()")"
   while true; do
     snap=$(last_snapshot)
     read -r _ _ _ value _ _ spot _ <<<"$snap"

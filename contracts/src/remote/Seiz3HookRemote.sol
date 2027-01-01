@@ -289,10 +289,18 @@ contract Seiz3HookRemote is IHooks, Ownable {
 
         // a buy of NVDAx pays the other currency in: zeroForOne when NVDAx is currency1
         BeforeSwapDelta delta = BeforeSwapDeltaLibrary.ZERO_DELTA;
-        if (params.zeroForOne != nvdaxIsCurrency0 && capacity != 0) {
+        if (params.zeroForOne != nvdaxIsCurrency0 && capacity != 0 && _within(params.sqrtPriceLimitX96, ask)) {
             delta = _fill(sender, params.amountSpecified, capacity, ask, open);
         }
         return (IHooks.beforeSwap.selector, delta, fee | LPFeeLibrary.OVERRIDE_FEE_FLAG);
+    }
+
+    /// @dev Whether a buyer with this price limit pays `ask`. The PoolManager doesn't check that: it compares the limit with
+    ///      the curve's price only, and not at all once a fill leaves nothing for the curve. A buyer with a lower limit gets
+    ///      the curve, which is at or above the ask whenever the hook sells, so the swap reverts there.
+    function _within(uint160 sqrtPriceLimitX96, uint256 ask) internal view returns (bool) {
+        uint160 atAsk = UnwindLib.sqrtPriceAt(ask, nvdaxIsCurrency0);
+        return nvdaxIsCurrency0 ? sqrtPriceLimitX96 >= atAsk : sqrtPriceLimitX96 <= atAsk;
     }
 
     /// @dev Sell up to `capacity` NVDAx at `ask` for the specified side of the swap; zero delta if that is less than
