@@ -75,7 +75,7 @@ Came up with audit finding 28 (the vault cannot sell stock after HyperCore shrin
 Came up with audit finding 10 (the gateway settles an order against an old position). That fix didn't cause it: the old gateway does the same. Unlike most other entries, the fix belongs in the contracts. It can't happen while CRE is off, as on the live stack. Fix it before turning CRE on.
 
 - **Problem:** CRE reads the position before HyperCore fills the short, but its report lands after the relayer's acknowledgement. If the relayer's HyperCore clock is also a second or more behind CRE's, the gateway takes the old position as the newer one, and `syncHedge` sends the short again.
-- **Cause:** [`_post`](contracts/src/remote/HyperCoreGateway.sol#L207) compares the two sources by time alone, and their clocks can differ. [`syncHedge`](contracts/src/remote/Seiz3VaultRemote.sol#L381) checks `settled()` only while an order is pending, so a report that lands after the short is confirmed does the same harm.
+- **Cause:** [`_post`](contracts/src/remote/HyperCoreGateway.sol#L211) compares the two sources by time alone, and their clocks can differ. [`syncHedge`](contracts/src/remote/Seiz3VaultRemote.sol#L381) checks `settled()` only while an order is pending, so a report that lands after the short is confirmed does the same harm.
 - **Checked:** in Foundry tests on 2026-12-30, with the relayer's clock one second behind, a liquidation of 40 NVDA ended with a short of 80, whether the report landed before or after the sync. With equal clocks it stayed at 40.
 - **To do:** in `_post`, ignore a CRE report unless its time is at least a few seconds after the last acknowledgement (`executedAt`). A trial with 10 seconds stopped both cases, and the other contract tests still passed. The margin has to be larger than the clocks can differ, so measure that first. Letting only the relayer's snapshots settle orders is not enough: it misses the report that lands after the sync. Check that the margin also covers the audit's lead "A DON snapshot can mix one node's time with another node's position". Start with a failing test for both cases.
 - **Until then:** keep CRE off for the gateway (`scripts/base-stack.sh sepolia cre-forwarder off`).
@@ -154,26 +154,16 @@ What is left of audit finding 21 (a depositor takes a part of a margin top-up). 
 - **Problem:** if the operator sends margin to the hedge account without a word, the next snapshot counts it as the hedge's gain, and whoever deposited just before takes a part. When margin is taken out that way, the LPs pay for it. Only the operator can cause it, by skipping a step.
 - **Cause:** all the vault sees is a balance that has changed. It can't tell who changed it.
 - **Checked:** `test_topUp_withoutStartMarginMove_isTheLps` in `MarginTopUpCapture.t.sol`.
-- **To do:** let the bots raise an alert when [`usdcHeld`](contracts/src/remote/HyperCoreGateway.sol#L357)'s cash changes by more than a few USDC while the position stays the same and no margin move is under way.
+- **To do:** let the bots raise an alert when [`usdcHeld`](contracts/src/remote/HyperCoreGateway.sol#L361)'s cash changes by more than a few USDC while the position stays the same and no margin move is under way.
 - **Until then:** move margin only with the script. It needs the new vault: the one that is live has no `startMarginMove`.
 
 ## The new `activate` hasn't run on Base Sepolia yet
 
 Came up with audit finding 15 too. The live vault was activated with the old code and can't be upgraded, so the fix arrives with the redeploy.
 
-- **What changed:** `scripts/base-stack.sh sepolia activate` now reads the hedge account's balance from HyperCore, passes it to `activateCore` and waits until the gateway shows the same. `activateCore` reverts with `LowMargin` on any other amount, and on 0: also when the gateway still shows margin that has left the account, which the LPs used to pay for (found while checking finding 20). It also refuses while the account has 12 USDC or more of NVDA open (next entry), and says how to close it.
+- **What changed:** `scripts/base-stack.sh sepolia activate` now reads the hedge account's balance from HyperCore, passes it to `activateCore` and waits until the gateway shows the same. `activateCore` reverts with `LowMargin` on any other amount, and on 0: also when the gateway still shows margin that has left the account, which the LPs used to pay for (found while checking finding 20). It also refuses while the account has 12 USDC or more of NVDA open, and says how to close it. Called by hand, `activateCore` itself refuses that too since the small audit leads (`HedgeDrift`).
 - **Checked:** the whole command on a local stack with the real relayer, and reading a balance from HyperCore's testnet. Not the two together.
 - **To do with the redeploy:** fund the hedge account, start the relayer, run `activate`, and check that the "operator margin" it prints is all that the hedge account holds. Do this before LPs deposit.
-
-## Activated by hand, a new vault can take over an old vault's short
-
-Came up with audit finding 20 (liquidation before activation), and is a lead in the audit report ("Two vaults can share one hedge account"). Fixed in `scripts/base-stack.sh <net> activate`, which refuses. What is left is in the contracts: `activateCore` called by hand doesn't check.
-
-- **Problem:** every deploy uses the same hedge account. If an earlier vault's short is still open there at activation, the new LPs carry what it earns or loses, without any stock against it, until somebody calls `syncHedge`.
-- **Cause:** [`activateCore`](contracts/src/remote/Seiz3VaultRemote.sol#L552) checks the account's balance, not its position.
-- **Checked:** in a Foundry test on 2026-12-31, with 40 NVDA left short, a price drop of 10% raised `totalAssets` from 100,000 to 100,782 USDC. A rise costs the LPs as much. The script was checked on a local stack with the real relayer: it refused, a stranger closed the short through the new vault, and then it activated. The live hedge account had no position on 2026-12-31.
-- **To do:** in `activateCore`, `if (_shortNotional(_shortOnCore(), _corePxUsdc(_oraclePx())) >= MIN_LIQUIDATION) revert HedgeDrift();`. It took 45 bytes on top of 22, and there are 85 left (see "The vault is close to the contract size limit").
-- **Until then:** activate only with the script.
 
 ## The new vault needs the new keeper and risk engine first
 
@@ -184,6 +174,7 @@ Came up with audit finding 16 (a liquidation spends the USDC that queued LPs wai
 - **Checked:** on a local stack on 2026-12-30, the old keeper on the new vault sold stock once, then had 86 liquidations refused in 90 seconds, and the queued LP wasn't paid. With the new keeper the LP was paid after 16 seconds.
 - **Finding 17 needs the new keeper too:** after a margin top-up, only the keeper's next sync sends a short that HyperCore closed. The old keeper never sends that sync. On a local stack on 2026-12-30 it left the stock without a short and deposits open until the run ended. With the new keeper the short was sent within 5 seconds. If it happens, anyone can call `syncHedge()` on the vault.
 - **Finding 28 needs the new keeper too:** after HyperCore closed the short, the old keeper waits for an offer there before it sells, though that sale buys nothing back. On a local stack on 2026-12-31 with nobody offering, it held all the stock until the run ended. The new keeper sold everything within 60 seconds.
+- **The closed-short lead needs both too:** the keeper now also sends `shortOnCore`, the position in the gateway's last snapshot, and the new risk engine refuses a request without it. With the old keeper a short that HyperCore closes goes unnoticed until the next sale or sync.
 - **The running keeper can also stop for good:** after three failed sends in a row its breaker opens and never tries again. That is fixed with finding 22, and the rebuild brings it. Until then, restart the keeper when its `/health` endpoint says `breaker-open`.
 - **Start the relayer first:** without a fresh snapshot on the gateway, the vault's margin views revert and the keeper stops at its startup check. `base-stack.sh sepolia live` waits for the relayer, and in docker the keeper restarts until the first snapshot is there.
 - **To do with the redeploy:** update both before the new vault goes live, or together with it. They work with the old vault too. `pnpm base:up` rebuilds the image they share. On the VPS, add `--build` to the command in [`docker-compose.vps.yml`](docker-compose.vps.yml#L3), or the old image keeps running.
@@ -211,7 +202,7 @@ Came up with audit finding 16 too. This one belongs in the contracts, with a sma
 
 Came up with audit finding 14. This one belongs in the contracts. It doesn't block anything now.
 
-- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 188 left with the fixes up to 28 and the mark price leads, measured on 2027-01-02. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them.
+- **Problem:** a contract can have at most 24,576 bytes. `Seiz3VaultRemote` has 143 left with the fixes up to 28 and all the audit leads, measured on 2027-01-02. That is without five functions that only reverted (`topUpMargin`, `withdrawMargin`, `sweepSpotToDex`, `setMarginDepositDex`, `addApiWallet`): finding 23 didn't fit on top of 21 and 22 with them.
 - **To do when a fix doesn't fit:** `optimizer_runs = 1` in `foundry.toml` saves about 350 bytes more, but every call then costs a little more gas.
 - **Also then:** the README's contract notes still give an old size. Measure it once all fixes are merged.
 
@@ -229,14 +220,22 @@ Came up with audit finding 19 too. The code is done; this is about the redeploy.
 
 - **Problem:** the hook sells only at a price of at most 15 seconds, and the relayer that ran until now posts every 30 (`HEARTBEAT_MS=30000` in `.env.local`, to save gas). With that relayer the new hook is closed about half the time and buyers get the curve. No funds at risk.
 - **Checked:** the live gateway's snapshots over two separate hours in December 2026: one every 31 seconds, 1 second old when it lands (2 at most). A limit of 15 seconds is closed 52% of that time.
-- **To do with the redeploy:** update the relayer before the new hook goes live, or together with it. It works with the old contracts too. `HEARTBEAT_MS` can stay at 30000: the new relayer posts every 10 seconds by itself while the vault holds stock.
+- **To do with the redeploy:** update the relayer before the new hook goes live, or together with it. It works with the old contracts too. For the hook alone `HEARTBEAT_MS` could stay at 30000, since the new relayer posts every 10 seconds by itself while the vault holds stock. The new gateway needs it lower (next entry).
+
+## The heartbeat has to be a third of `maxStateAge` or less
+
+Came up with the audit lead on old prices. The code is done; this is about the redeploy.
+
+- **Why:** the new gateway's `maxStateAge` is 60 seconds, not 120, so that a liquidation doesn't pay by a price the stock has long left. Past it the vault takes no liquidations or deposits, and LPs can't leave while something is open. At a third, one snapshot can go missing and nothing stops. At 30000 the next one lands after 62 seconds or so, just too late.
+- **To do with the redeploy:** set `HEARTBEAT_MS` in `.env.local` to 20000 or less (it was 30000), before the new gateway goes live. It costs half as much gas again while the vault holds no stock. With stock the relayer posts every 10 seconds anyway.
+- **Whenever either one changes:** `setMaxStateAge` on the gateway and `HEARTBEAT_MS` go together, and so does `STOCK_HEARTBEAT_MS` if it is ever the longer one. `MAX_STATE_AGE` sets the first in `DeployRemote.s.sol`; don't set it to 120 out of habit.
 
 ## The live relayer has run out of gas
 
 Found while checking finding 19 on 2026-12-31. Nothing to fix in the code.
 
 - **Problem:** the last snapshot on Base Sepolia is from 2026-12-26 19:02 UTC. The relayer's account `0x6011da83A1E548ea07bf842c85F4dAFe607F40cB` holds 0.0000003 ETH, about one snapshot's worth. Until it posts again, the live vault takes no liquidations, deposits or withdrawals. Finding 23's fix lets LPs leave without the relayer, but only from a vault deployed after it.
-- **To do:** send it Base Sepolia ETH. A snapshot costs about 0.00000027 ETH, so a day takes 0.00075 ETH at one every 31 seconds, and 0.0021 ETH if the vault holds stock all day. 0.05 ETH lasts at least three weeks at that gas price.
+- **To do:** send it Base Sepolia ETH. A snapshot costs about 0.00000027 ETH, so a day takes 0.0011 ETH at one every 21 seconds (`HEARTBEAT_MS` 20000), and 0.0021 ETH if the vault holds stock all day. 0.05 ETH lasts at least three weeks at that gas price.
 - **So that it doesn't go unnoticed again:** the bots warn about a relayer low on ETH and about a silent gateway, but without `ALERT_WEBHOOK_URL` only in their own log. Set it. With stock in the vault, LPs of the redeployed vault can leave at a lower price after a day without the relayer.
 - **Then check:** `scripts/base-stack.sh sepolia status` shows the snapshot's age. If it stays old, the relayer itself is down too: restart it.
 
@@ -315,7 +314,7 @@ Came up with audit finding 28 (the vault cannot sell stock after HyperCore shrin
   [`RemoteActors.s.sol`](contracts/script/RemoteActors.s.sol#L45) sets 0.5 NVDA every 10 or 30 seconds. The demo's 200 USDC deposit buys less than 1 NVDA, which is sold in about a minute.
 - **Faster for now:** more margin. With enough for the short, the next `syncHedge` sends it, and the LPs no longer carry the price (`scripts/base-stack.sh <net> margin <usdc>`).
 - **To do before the vault holds bigger amounts:** lower `cooldownClosedSec` (`RiskParams.setParams`, by the owner, at any time). It paces every sale after the bell, so check that the pool gets refilled as fast: each step may move its price by `maxImpactBps`.
-- **If that isn't enough:** let [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L701) sell all the stock that has no short in one step. The chunk is small so that the short is never far over the stock before its buy-back lands, and this stock needs no buy-back. `maxImpactBps` still limits the step. Leave the hook at one `maxUnhedged` per snapshot: its price is public before it changes.
+- **If that isn't enough:** let [`_saleLimit`](contracts/src/remote/Seiz3VaultRemote.sol#L705) sell all the stock that has no short in one step. The chunk is small so that the short is never far over the stock before its buy-back lands, and this stock needs no buy-back. `maxImpactBps` still limits the step. Leave the hook at one `maxUnhedged` per snapshot: its price is public before it changes.
 
 ## "How it works" shows a lower ask than the new hook's
 
@@ -329,7 +328,7 @@ Came up with audit finding 24 (the hook ask sits below the buy-back price cap). 
 Applies to every finding, not just 19. Nothing to fix in the code.
 
 - **Problem:** the vault, the hook, the gateway and `RiskParams` on Base Sepolia can't be upgraded, so they keep the audit's bugs whatever is merged. Sending the relayer ETH gets the live stack running again, but on the old contracts. It is fine for a testnet demo; don't put real money in.
-- **When:** redeploy once, after the audit's fixes are merged, up to finding 28 and the leads' pull requests on top of it. An earlier redeploy would have to be repeated.
+- **When:** redeploy once, after the audit's fixes are merged, up to finding 28 and the two pull requests for the leads on top of it. An earlier redeploy would have to be repeated.
 - **From where:** the top branch of the stack, or after merging all of its pull requests. `main` and `improve-contract` don't have the fixes yet.
 - **Before the new contracts, or together with them:** the new relayer, keeper and risk engine, and ETH for the relayer. The new stack uses the same relayer account unless `BASE_RELAYER_PRIVATE_KEY` changes. The other entries that mention the redeploy have the details.
 - **Until the new relayer runs:** don't use `to-xyz` or `from-xyz` while LPs have money in the vault. The old relayer can miss USDC on its way between the two balances, and the share price is off by as much until its next snapshot.
