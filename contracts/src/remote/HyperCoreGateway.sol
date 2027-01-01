@@ -64,7 +64,8 @@ contract HyperCoreGateway is ReceiverTemplate {
         None, // too old, and something is open whose value has moved since; or there is no price for the stock
         Fresh,
         Unchanged, // too old for everything else, but nothing is open: the account is as it was
-        Floor // something is open and no snapshot has come for `GONE_AFTER`: the stock counts for nothing
+        Floor, // something is open and no snapshot has come for `GONE_AFTER`: the stock counts for nothing
+        Apart // as `Fresh`, but the short's mark is over `maxMarkGapBps` off the oracle: good for leaving, not for deposits
     }
 
     uint8 public constant TIF_IOC = 3;
@@ -77,6 +78,7 @@ contract HyperCoreGateway is ReceiverTemplate {
     uint256 internal constant SMALL_SHORT = 12e6;
     /// @dev How far ahead of the block a snapshot's observation may be (HyperCore's clock vs block time).
     uint256 internal constant MAX_CLOCK_SKEW = 60;
+    uint256 internal constant BPS = 10_000;
 
     uint32 public immutable perpIndex; // precompile read id: perpDexIndex × 10000 + index
     uint32 public immutable perpDexIndex;
@@ -85,6 +87,9 @@ contract HyperCoreGateway is ReceiverTemplate {
     address public hedgeAccount; // the HyperCore address that holds the short (informational: relayer, API, CRE)
     address public relayer;
     uint32 public maxStateAge = 120;
+    /// @notice How far the mark may be off the oracle, in bps of it, before the vault closes its deposits. Keep it at
+    ///         `RiskParams.hedgeCapBps`: within that the vault's orders can fill, and the gap costs no more than they may.
+    uint16 public maxMarkGapBps = 100;
 
     Snapshot internal _last;
     uint64 public actionCount; // orders requested so far; nonces run from 1
@@ -96,6 +101,7 @@ contract HyperCoreGateway is ReceiverTemplate {
     event HedgeAccountSet(address hedgeAccount);
     event RelayerSet(address relayer);
     event MaxStateAgeSet(uint32 age);
+    event MaxMarkGapSet(uint16 bps);
     event OrderRequested(
         uint64 indexed nonce,
         uint32 asset,
@@ -121,6 +127,7 @@ contract HyperCoreGateway is ReceiverTemplate {
     error BadAck(uint64 executedNonce, uint64 actionCount);
     error UnknownAsset(uint32 index);
     error ForwarderNotSet();
+    error MarkUnderLimit(uint64 markPx, uint64 oraclePx);
 
     /// @param forwarder_ the Chainlink forwarder allowed to deliver CRE snapshots (`ReceiverTemplate`)
     constructor(address owner_, address forwarder_, address relayer_, uint32 perpIndex_, uint32 perpDexIndex_)
@@ -157,6 +164,11 @@ contract HyperCoreGateway is ReceiverTemplate {
     function setMaxStateAge(uint32 age) external onlyOwner {
         maxStateAge = age;
         emit MaxStateAgeSet(age);
+    }
+
+    function setMaxMarkGap(uint16 bps) external onlyOwner {
+        maxMarkGapBps = bps;
+        emit MaxMarkGapSet(bps);
     }
 
     // ═══ writes (the vault's CoreWriter) ═══════════════════════════════════
@@ -236,7 +248,7 @@ contract HyperCoreGateway is ReceiverTemplate {
     ///      leave their part of the stock to the others and go. The short gains what the stock loses and the other way
     ///      round, so a price without the stock is under the true one by about what the stock was worth.
     /// @return basis what the others are good for; on `None`, nothing
-    /// @return usdc everything in the account, USD 6 dec: on the perp DEX, the short's uPnL included, and spot
+    /// @return usdc everything in the account, USD 6 dec: on the perp DEX, the short's result included, and spot (`_held`)
     /// @return cash that without what the open position has earned or lost so far (`usdcHeld`)
     /// @return px the stock's oracle price, raw perp px; 0 on `Floor`
     function valuation(uint64 stock) external view returns (Basis basis, uint256 usdc, uint256 cash, uint64 px) {
@@ -245,7 +257,7 @@ contract HyperCoreGateway is ReceiverTemplate {
         px = s.oraclePx;
 
         if (fresh()) {
-            if (px != 0 || stock == 0) basis = Basis.Fresh;
+            if (px != 0 || stock == 0) basis = _apart(s) ? Basis.Apart : Basis.Fresh;
         } else if (s.observedAt != 0) {
             uint256 short = SignedMath.abs(s.szi) * px; // raw px × size units is USD 6 dec
             bool closed = s.szi == 0 || (px != 0 && short < SMALL_SHORT);
@@ -296,6 +308,24 @@ contract HyperCoreGateway is ReceiverTemplate {
         return _read(index).markPx;
     }
 
+    /// @notice The oracle price, for a short about to be sent with a limit `capBps` under it. Not a precompile either: the
+    ///         vault has no room to compare the two prices itself.
+    /// @dev Reverts while the mark is under that limit. HyperCore fills near the mark, so the order would be cancelled, and
+    ///      the vault would have paid for stock that gets no short.
+    function pxToShort(uint16 capBps) external view returns (uint64 px) {
+        Snapshot memory s = _read(perpIndex);
+        px = s.oraclePx;
+        if (px == 0) revert UnknownAsset(perpIndex);
+        if (s.markPx < uint256(px) * (BPS - capBps) / BPS) revert MarkUnderLimit(s.markPx, px);
+    }
+
+    /// @notice `accountMarginSummary`'s account value, 0 when negative: the margin behind the vault's short. One number, which
+    ///         takes the vault less code to read than the struct.
+    function marginUsdc() external view returns (uint256) {
+        int64 value = _read(perpIndex).accountValue;
+        return value > 0 ? uint64(value) : 0;
+    }
+
     /// @notice accountMarginSummary precompile, for the vault's perp DEX.
     function accountMarginSummary(uint32 dex, address user)
         external
@@ -328,14 +358,33 @@ contract HyperCoreGateway is ReceiverTemplate {
         return _held(_read(perpIndex));
     }
 
-    function _held(Snapshot memory s) internal pure returns (uint256 total, uint256 cash) {
+    /// @dev HyperCore values the position at the mark, and the vault its stock at the oracle price. On a thin book the two
+    ///      part, and a gap that opens and closes would move the share price for anyone to come or go at. So the position
+    ///      counts at the oracle price too. With the mark further off (`_apart`) the vault can't count on closing it near
+    ///      there: then it is the lower of the two, so that nobody leaves with more than the others may be left with.
+    function _held(Snapshot memory s) internal view returns (uint256 total, uint256 cash) {
         uint256 spot = Units.spotWeiToUsdc(s.spotUsdcWei);
         int256 value = s.accountValue;
-        int256 pnl = int256(uint256(s.ntlPos)) - int256(uint256(s.entryNtl)); // a long's
+        int256 ntl = int256(uint256(s.ntlPos)); // at the mark
+        int256 pnl = ntl - int256(uint256(s.entryNtl)); // a long's
         if (s.szi < 0) pnl = -pnl;
         int256 rest = value - pnl + int256(spot);
-        total = (value > 0 ? uint256(value) : 0) + spot;
         cash = rest > 0 ? uint256(rest) : 0;
+
+        if (s.szi != 0 && s.oraclePx != 0) {
+            int256 gap = ntl - int256(SignedMath.abs(s.szi) * s.oraclePx);
+            int256 atOracle = s.szi < 0 ? value + gap : value - gap;
+            if (atOracle < value || !_apart(s)) value = atOracle;
+        }
+        total = (value > 0 ? uint256(value) : 0) + spot;
+    }
+
+    /// @dev Whether the mark is too far off the oracle to price a position by either. Without one, or with one that counts as
+    ///      none, the gap costs nobody anything.
+    function _apart(Snapshot memory s) internal view returns (bool) {
+        uint64 px = s.oraclePx;
+        if (px == 0 || SignedMath.abs(s.szi) * px < SMALL_SHORT) return false;
+        return Units.diffBps(s.markPx, px) > maxMarkGapBps;
     }
 
     /// @notice coreUserExists precompile: the hedge account as last seen, however old (an account never disappears).
@@ -346,6 +395,8 @@ contract HyperCoreGateway is ReceiverTemplate {
     function _read(uint32 index) internal view returns (Snapshot memory s) {
         if (index != perpIndex) revert UnknownAsset(index);
         s = _last;
-        if (s.observedAt == 0 || block.timestamp > uint256(s.observedAt) + maxStateAge) revert StaleState(s.observedAt);
+        if (s.observedAt == 0 || block.timestamp > uint256(s.observedAt) + maxStateAge) {
+            revert StaleState(s.observedAt);
+        }
     }
 }
